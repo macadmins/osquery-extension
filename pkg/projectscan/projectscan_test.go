@@ -2,6 +2,7 @@ package projectscan
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -150,6 +151,25 @@ func TestAnUnusableSourceWithoutFindingsIsReported(t *testing.T) {
 	}
 }
 
+// TestARosterFailureNamesEachRequestedPath: when osquery cannot be reached for the roster, a
+// query naming project paths gets the failure once for each path, with that path as
+// project_path, so the constraint keeps it; a path redaction would change gets none.
+func TestARosterFailureNamesEachRequestedPath(t *testing.T) {
+	failing := &utils.MockOsqueryClienter{Err: errors.New("users table unavailable")}
+	named, secret := "/Users/alice/svc", "/Users/alice/ghp_"+strings.Repeat("a1", 12)
+	found := fixtureScanner().DiscoverAll(context.Background(), failing, nil,
+		map[string]struct{}{named: {}, secret: {}})
+	if len(found) != 1 || found[0].ProjectPath != named || !found[0].NamedPath ||
+		found[0].Warning.Code != WarnRosterUnreachable {
+		t.Errorf("rows = %+v, want one %s row for %s", found, WarnRosterUnreachable, named)
+	}
+	if found = fixtureScanner().DiscoverAll(context.Background(), failing, nil, nil); len(found) != 1 ||
+		found[0].ProjectPath != "" || found[0].Warning.Code != WarnRosterUnreachable {
+		t.Errorf("unconstrained rows = %+v, want one %s row with no project_path", found,
+			WarnRosterUnreachable)
+	}
+}
+
 // TestScanCapsRows: the row cap keeps the rows that fit, marks them incomplete, and reports the
 // cap for the account it stopped in and before the account after it.
 func TestScanCapsRows(t *testing.T) {
@@ -171,6 +191,40 @@ func TestScanCapsRows(t *testing.T) {
 	if listed != 2 || len(codes) != 2 || codes[0] != WarnRowLimitInHome || codes[1] != WarnRowLimitPreHome {
 		t.Errorf("listed %d, warnings %v, want 2 rows then %s and %s", listed, codes,
 			WarnRowLimitInHome, WarnRowLimitPreHome)
+	}
+}
+
+// TestRowBytesCountsTheBraces: an object with no columns is two bytes, and one with a single
+// column has no comma.
+func TestRowBytesCountsTheBraces(t *testing.T) {
+	scan := fixtureScanner()
+	scan.Publish = func(Row[testEntry, struct{}]) map[string]string { return map[string]string{} }
+	if got := scan.RowBytes(Row[testEntry, struct{}]{}, fsscan.UserHome{}); got != 2 {
+		t.Errorf("empty row = %d bytes, want 2 for {}", got)
+	}
+	scan.Publish = func(Row[testEntry, struct{}]) map[string]string { return map[string]string{"a": "b"} }
+	if got := scan.RowBytes(Row[testEntry, struct{}]{}, fsscan.UserHome{}); got != len(`{"a":"b"}`) {
+		t.Errorf("one-column row = %d bytes, want %d", got, len(`{"a":"b"}`))
+	}
+}
+
+// TestKeptRowsAreMeasuredIncomplete: a row the byte cap keeps is measured as it is kept, marked
+// incomplete, so a table whose incomplete form is longer cannot overrun the cap by a byte.
+func TestKeptRowsAreMeasuredIncomplete(t *testing.T) {
+	scan := fixtureScanner()
+	scan.Publish = func(r Row[testEntry, struct{}]) map[string]string {
+		complete := "false"
+		if r.ScanComplete {
+			complete = "true"
+		}
+		return map[string]string{"name": r.Entry.Name, "scan_complete": complete}
+	}
+	row := Row[testEntry, struct{}]{Entry: testEntry{Name: "one"}, ScanComplete: true}
+	completeSize := scan.RowBytes(row, fsscan.UserHome{})
+	kept, _, byBytes := scan.keepListedRows([]Row[testEntry, struct{}]{row},
+		Limits{Rows: 10, Bytes: completeSize}, fsscan.UserHome{})
+	if len(kept) != 0 || !byBytes {
+		t.Errorf("kept %+v, byBytes %v, want the row refused: incomplete it is one byte over", kept, byBytes)
 	}
 }
 

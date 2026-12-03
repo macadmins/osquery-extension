@@ -38,8 +38,11 @@ func capReached[E Entry, P any](rows []Row[E, P]) (byRows, byBytes bool) {
 func (scan Scanner[E, P, F]) RowBytes(r Row[E, P], account fsscan.UserHome) int {
 	r.User, r.UID, r.UserID = account.Name, account.UID, account.ID
 	published := scan.Publish(r)
-	// Two braces and a comma between each pair of columns.
-	total := 2 + len(published) - 1
+	// Two braces, and a comma between each pair of columns.
+	total := 2
+	if len(published) > 1 {
+		total += len(published) - 1
+	}
 	for column, value := range published {
 		// The quotes around the name and the value, and the colon between them.
 		total += JSONWidth(column) + JSONWidth(value) + 5
@@ -100,6 +103,9 @@ func (scan Scanner[E, P, F]) keepListedRows(rows []Row[E, P], room Limits,
 			if stopped {
 				continue
 			}
+			// Measured as it is kept, incomplete, in case a table's form of scan_complete is
+			// longer for an incomplete row.
+			r.ScanComplete = false
 			size := scan.RowBytes(r, account)
 			if room.Rows <= 0 || size > room.Bytes {
 				stopped, byRows, byBytes = true, room.Rows <= 0, size > room.Bytes
@@ -107,7 +113,6 @@ func (scan Scanner[E, P, F]) keepListedRows(rows []Row[E, P], room Limits,
 			}
 			room.Rows--
 			room.Bytes -= size
-			r.ScanComplete = false
 		}
 		kept = append(kept, r)
 	}

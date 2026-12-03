@@ -106,11 +106,11 @@ func (scan Scanner[E, P, F]) DiscoverWithin(ctx context.Context, clienter utils.
 	// osquery-go cancels the context only once osquery has closed the connection, so a query
 	// already cancelled has no reader, and opening a client can wait out the client's timeout.
 	if ctx.Err() != nil {
-		return scan.rosterRows(userFilter, Warning{Code: WarnCancelledPreHome})
+		return scan.rosterFailureRows(userFilter, pathFilter, Warning{Code: WarnCancelledPreHome})
 	}
 	client, err := clienter.NewOsqueryClient()
 	if err != nil {
-		return scan.rosterRows(userFilter, Warning{Code: WarnRosterUnreachable})
+		return scan.rosterFailureRows(userFilter, pathFilter, Warning{Code: WarnRosterUnreachable})
 	}
 	defer client.Close()
 	// Set before the roster is read, so the roster query is inside the budget.
@@ -121,9 +121,9 @@ func (scan Scanner[E, P, F]) DiscoverWithin(ctx context.Context, clienter utils.
 		// reached; any other failure is the roster's own, even when the query was cancelled
 		// meanwhile.
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return scan.rosterRows(userFilter, Warning{Code: WarnCancelledPreHome})
+			return scan.rosterFailureRows(userFilter, pathFilter, Warning{Code: WarnCancelledPreHome})
 		}
-		return scan.rosterRows(userFilter, Warning{Code: WarnRosterQueryFailed})
+		return scan.rosterFailureRows(userFilter, pathFilter, Warning{Code: WarnRosterQueryFailed})
 	}
 
 	var out []Row[E, P]
@@ -314,6 +314,37 @@ func (scan Scanner[E, P, F]) rosterRows(userFilter map[string]struct{}, w Warnin
 		rows = append(rows, scan.diagnostic(name, "", "", w))
 	}
 	return rows
+}
+
+// rosterFailureRows reports a stop before any account was read: under each requested user, and,
+// when the query names project paths, once for each path a row could match, with that path as
+// project_path, so the constraint does not filter the warning out and leave an empty result
+// that reads as "no rows here". It does not say whether a path is inside any home, which the
+// scan never learned. A path redaction would change, or one longer than the collector admits,
+// gets none, as in namedPathRows.
+func (scan Scanner[E, P, F]) rosterFailureRows(userFilter, pathFilter map[string]struct{},
+	w Warning) []Row[E, P] {
+	rows := scan.rosterRows(userFilter, w)
+	if pathFilter == nil {
+		return rows
+	}
+	paths := make([]string, 0, len(pathFilter))
+	for path := range pathFilter {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	out := make([]Row[E, P], 0, len(paths)*len(rows))
+	for _, path := range paths {
+		_, redacted := namedPathForm(path)
+		if redacted || len(path) > devclients.MaxProjectPathLen {
+			continue
+		}
+		for _, r := range rows {
+			r.ProjectPath, r.NamedPath = path, true
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // budgetCode distinguishes the two ways a scan stops short: the query went away, or the host

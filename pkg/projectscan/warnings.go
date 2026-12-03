@@ -112,8 +112,8 @@ var sentenceTemplates = map[Code]string{
 		"any account this query scanned, so nothing was read for it",
 	WarnNamedPathNoRows: "no {row} matches the project_path this query names, which is " +
 		"inside this account's home: the directory has no {sources}, or {unread}; " +
-		"the same query without the project_path constraint shows any warning " +
-		"about it",
+		"if a client records the directory as a project, the same query without the " +
+		"project_path constraint shows any warning about it",
 
 	WarnBudgetExhaustedPreHome: "the query budget was exhausted before this account was " +
 		"scanned, so none of its projects are listed",
