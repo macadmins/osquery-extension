@@ -174,7 +174,7 @@ An invalid version in `go.mod` is not dropped on its own: the parser rejects the
 
 ### Warning codes
 
-Every warning row holds one sentence from a fixed list in `warnings.go`, followed by details in brackets, such as `[count=4]` or `[reason=denied]`. The code names below are the identifiers this documentation and the source use; the column publishes the sentence, so a query selects a kind of warning with `LIKE` on the sentence's opening words, or on the `go.mod:`/`go.sum:` prefix. Every warning row reads `scan_complete = 0`.
+Every warning row holds one sentence from a fixed list, in `warnings.go` and in `pkg/projectscan/warnings.go` for the findings the scan shares with other tables, followed by details in brackets, such as `[count=4]` or `[reason=denied]`. The code names below are the identifiers this documentation and the source use; the column publishes the sentence, so a query selects a kind of warning with `LIKE` on the sentence's opening words, or on the `go.mod:`/`go.sum:` prefix. Every warning row reads `scan_complete = 0`.
 
 The terms the sentences use:
 

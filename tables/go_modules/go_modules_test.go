@@ -500,10 +500,10 @@ func TestPublicationRules(t *testing.T) {
 		t.Errorf("a valid hash was dropped: %q", r["module_hash"])
 	}
 	finding := warning{Code: warnSourceUnreadable}
-	if got := publish(row{SourceFile: goSumFile, Warning: finding})["warning"]; got != "go.sum: "+finding.render() {
+	if got := publish(row{SourceFile: goSumFile, Warning: finding})["warning"]; got != "go.sum: "+render(finding) {
 		t.Errorf("a finding about go.sum = %q, want the go.sum: prefix", got)
 	}
-	if got := publish(row{SourceFile: "../go.mod", Warning: finding})["warning"]; got != finding.render() {
+	if got := publish(row{SourceFile: "../go.mod", Warning: finding})["warning"]; got != render(finding) {
 		t.Errorf("a file name outside the closed set was published as a prefix: %q", got)
 	}
 	if got := publish(row{SourceFile: goModFile})["warning"]; got != "" {
@@ -523,25 +523,9 @@ func TestPublicationRules(t *testing.T) {
 // reach the warning column as the unclassified fallback.
 func TestEveryWarningHasASentence(t *testing.T) {
 	for code, sentence := range warnSentences {
-		if sentence == "" || !strings.HasPrefix((warning{Code: code}).render(), sentence) {
+		if sentence == "" || !strings.HasPrefix(render(warning{Code: code}), sentence) {
 			t.Errorf("%s does not render as its sentence", code)
 		}
-	}
-}
-
-func TestWarningRender(t *testing.T) {
-	w := warning{Code: warnWorkspaceListTruncated, Count: 3, Limit: 500, Line: 7,
-		Class: fsscan.ClassTooLarge, Reason: fsscan.OmittedHomeMissing}
-	want := warnSentences[warnWorkspaceListTruncated] +
-		" [count=3; limit=500; line=7; reason=" + string(fsscan.ClassTooLarge) + "; reason=home_missing]"
-	if got := w.render(); got != want {
-		t.Errorf("render = %q, want %q", got, want)
-	}
-	if got := (warning{}).render(); got != "" {
-		t.Errorf("empty warning rendered %q", got)
-	}
-	if got := (warning{Code: "invented"}).render(); got != "unclassified finding (invented)" {
-		t.Errorf("unknown code rendered %q", got)
 	}
 }
 
