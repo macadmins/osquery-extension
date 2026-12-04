@@ -212,7 +212,21 @@ func validPort(registry string) bool {
 
 // validVersion reports whether a provider version can be reported.
 func validVersion(version string) bool {
-	return len(version) <= maxVersionLen && versionRe.MatchString(version) && credentialFree(version)
+	if len(version) > maxVersionLen || !credentialFree(version) {
+		return false
+	}
+	match := versionRe.FindStringSubmatch(version)
+	if match == nil {
+		return false
+	}
+	// Terraform's version library stores each part in a uint64, so a larger one is not a version
+	// it can read.
+	for _, part := range match[1:4] {
+		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // validConstraints reports whether a constraint string can be reported: empty, which Terraform
@@ -363,7 +377,11 @@ func allDigits(text string) bool {
 // or a payload of another length is not a record a verifier could use, and listing it would
 // overstate what the lock file can verify. Base64 decoding skips carriage returns and newlines,
 // so an `h1:` payload must also equal its digest's encoding.
+// A hash containing a known credential format is dropped as every other value is.
 func validHash(hash string) bool {
+	if !credentialFree(hash) {
+		return false
+	}
 	if payload, ok := strings.CutPrefix(hash, hashSchemeZip); ok {
 		decoded, err := hex.DecodeString(payload)
 		return err == nil && len(decoded) == sha256.Size && payload == strings.ToLower(payload)
@@ -476,6 +494,11 @@ func parseLock(data []byte) parseResult {
 		if line := unknownAttributeLine(block.Body.Attributes); line > 0 {
 			return parseResult{Malformed: true, ErrorLine: line}
 		}
+		// Past the cap, every block is still checked for what makes the file malformed, and
+		// nothing more is listed or counted.
+		if result.Truncated {
+			continue
+		}
 		if !isASCII(block.Labels[0]) {
 			result.NonASCIISources++
 			continue
@@ -493,7 +516,7 @@ func parseLock(data []byte) parseResult {
 		// entry that would have been listed is cut.
 		if len(result.Entries) >= maxEntriesPerFile {
 			result.Truncated = true
-			break
+			continue
 		}
 		listed[entry.Source] = struct{}{}
 		result.Entries = append(result.Entries, entry)

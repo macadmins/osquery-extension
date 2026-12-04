@@ -282,20 +282,21 @@ func TestParseLockHashes(t *testing.T) {
 		hash string
 		kept bool
 	}{
-		"a zip hash":                    {zipHash, true},
-		"a directory hash":              {dirHash, true},
-		"uppercase hex":                 {"zh:" + strings.ToUpper(strings.TrimPrefix(zipHash, "zh:")), false},
-		"a short zip hash":              {zipHash[:len(zipHash)-2], false},
-		"a long zip hash":               {zipHash + "00", false},
-		"non-hex digits":                {"zh:" + strings.Repeat("g", 64), false},
-		"a short directory hash":        {dirHash[:len(dirHash)-4], false},
-		"padding bits not zero":         {nonCanonical, false},
-		"a newline in a directory hash": {dirHash[:20] + "\n" + dirHash[20:], false},
-		"a trailing carriage return":    {dirHash + "\r\n", false},
-		"an unknown scheme":             {"h2:" + strings.TrimPrefix(dirHash, "h1:"), false},
-		"no scheme":                     {strings.TrimPrefix(zipHash, "zh:"), false},
-		"a credential as a payload":     {"zh:ghp_" + strings.Repeat("a", 36), false},
-		"empty":                         {"", false},
+		"a zip hash":                       {zipHash, true},
+		"a directory hash":                 {dirHash, true},
+		"uppercase hex":                    {"zh:" + strings.ToUpper(strings.TrimPrefix(zipHash, "zh:")), false},
+		"a short zip hash":                 {zipHash[:len(zipHash)-2], false},
+		"a long zip hash":                  {zipHash + "00", false},
+		"non-hex digits":                   {"zh:" + strings.Repeat("g", 64), false},
+		"a short directory hash":           {dirHash[:len(dirHash)-4], false},
+		"padding bits not zero":            {nonCanonical, false},
+		"a credential in a directory hash": {"h1:AKIA" + strings.Repeat("A", 39) + "=", false},
+		"a newline in a directory hash":    {dirHash[:20] + "\n" + dirHash[20:], false},
+		"a trailing carriage return":       {dirHash + "\r\n", false},
+		"an unknown scheme":                {"h2:" + strings.TrimPrefix(dirHash, "h1:"), false},
+		"no scheme":                        {strings.TrimPrefix(zipHash, "zh:"), false},
+		"a credential as a payload":        {"zh:ghp_" + strings.Repeat("a", 36), false},
+		"empty":                            {"", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result := parseLock([]byte(lockBlock(aws, "1.0.0", "", testCase.hash)))
@@ -373,6 +374,10 @@ func TestParseLockRepeatsAndCap(t *testing.T) {
 	for index := range maxEntriesPerFile + 2 {
 		data.WriteString(lockBlock("registry.terraform.io/hashicorp/p"+strconv.Itoa(index), "1.0.0",
 			"", "h2:x"))
+	}
+	if past := parseLock([]byte(data.String() + "terraform {\n}\n")); !past.Malformed {
+		t.Errorf("result = %d entries, malformed %v, want a block past the cap to make the file malformed",
+			len(past.Entries), past.Malformed)
 	}
 	result = parseLock([]byte(data.String()))
 	if len(result.Entries) != maxEntriesPerFile || !result.Truncated ||
@@ -452,7 +457,8 @@ func TestSourceGrammar(t *testing.T) {
 func TestVersionAndConstraintGrammar(t *testing.T) {
 	for version, want := range map[string]bool{
 		"1.2.3": true, "0.0.1": true, "1.2.3-rc.1": true, "1.2.3-beta": true,
-		"v1.2.3": false, "1.2": false, "01.2.3": false, "1.2.3+build": true, "1.2.3-rc.1+local.2": true, "1.2.3+": false, "1.2.3+a..b": true, "1.2.3-rc..1": true, "1.2.3-.x+y.": true, "1.2.3-a_b": false, "1.2.3-": false,
+		"v1.2.3": false, "1.2": false, "01.2.3": false, "1.2.3+build": true, "1.2.3-rc.1+local.2": true, "18446744073709551615.0.0": true, "18446744073709551616.0.0": false, "1.18446744073709551616.0": false, "1.2.18446744073709551616": false,
+		"1.2.3+": false, "1.2.3+a..b": true, "1.2.3-rc..1": true, "1.2.3-.x+y.": true, "1.2.3-a_b": false, "1.2.3-": false,
 		"1.2.3 ": false, "latest": false, "": false,
 	} {
 		if got := validVersion(version); got != want {

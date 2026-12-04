@@ -17,7 +17,7 @@ A query for an advisory can therefore give a false positive for a provider the c
 
 ### Comparing versions
 
-osquery's `version_compare()` and `COLLATE version` do not order Terraform versions the way Terraform does for a pre-release: `version_compare('1.4.2-rc.1', '1.4.2')` is `1`, while Terraform sorts a pre-release before its release. Release versions compare correctly, so a range query is safe for them, and a pre-release needs an exact match or a check with Terraform in the project.
+osquery's `version_compare()` and `COLLATE version` ([osquery/sql/sqlite_version.cpp](https://github.com/osquery/osquery/blob/master/osquery/sql/sqlite_version.cpp)) do not order Terraform versions the way Terraform does when a version has a pre-release or build metadata. `version_compare('1.4.2-rc.1', '1.4.2')` is `1`, while Terraform sorts a pre-release before its release; and osquery orders `1.2.3+local` above `1.2.3`, which Terraform gives the same precedence, so a range with an inclusive upper bound of `1.2.3` misses it. Bare `MAJOR.MINOR.PATCH` versions compare correctly, so a range query is safe for them. A version with a pre-release or build metadata needs an exact match or a check with Terraform in the project.
 
 ## Sources
 
