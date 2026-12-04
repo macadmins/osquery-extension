@@ -1,0 +1,42 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "terraform_providers",
+    srcs = [
+        "discover.go",
+        "parse.go",
+        "terraform_providers.go",
+        "warnings.go",
+    ],
+    importpath = "github.com/macadmins/osquery-extension/tables/terraform_providers",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/devclients",
+        "//pkg/projectscan",
+        "//pkg/redact",
+        "//pkg/utils",
+        "@com_github_hashicorp_hcl_v2//:hcl",
+        "@com_github_hashicorp_hcl_v2//hclsyntax",
+        "@com_github_osquery_osquery_go//plugin/table",
+        "@com_github_zclconf_go_cty//cty",
+    ],
+)
+
+go_test(
+    name = "terraform_providers_test",
+    srcs = [
+        "owner_test.go",
+        "parse_test.go",
+        "refusal_unix_test.go",
+        "refusal_windows_test.go",
+        "terraform_providers_test.go",
+    ],
+    embed = [":terraform_providers"],
+    deps = [
+        "//pkg/fsscan",
+        "//pkg/projectscan",
+        "//pkg/testutil",
+        "//pkg/utils",
+        "@com_github_osquery_osquery_go//plugin/table",
+    ],
+)

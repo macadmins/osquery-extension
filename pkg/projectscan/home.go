@@ -1,0 +1,269 @@
+package projectscan
+
+import (
+	"context"
+	"sort"
+	"time"
+
+	"github.com/macadmins/osquery-extension/pkg/devclients"
+	"github.com/macadmins/osquery-extension/pkg/fsscan"
+)
+
+// DiscoverHome lists the rows for every recorded project of one account. Each project's rows
+// carry their own scan_complete, and a problem finding the projects is a warning row for the
+// account. remaining is what the query can still return.
+//
+// pathFilter is the set of paths a `project_path =` constraint names, or nil. With one, the
+// named paths inside this home are the projects, and no list is read; a home that contains none
+// of them is not opened at all.
+func (scan Scanner[E, P, F]) DiscoverHome(ctx context.Context, account fsscan.UserHome,
+	deadline time.Time, remaining, limits Limits, pathFilter map[string]struct{}) []Row[E, P] {
+	home, owner := account.Path, account.OwnerID()
+	seams := scan.seams()
+	var out []Row[E, P]
+	note := func(w Warning) { out = append(out, Row[E, P]{Home: home, Warning: w}) }
+
+	// A string comparison, before anything is opened.
+	var named []string
+	if pathFilter != nil {
+		for path := range pathFilter {
+			if namedPathIn(home, path) {
+				named = append(named, path)
+			}
+		}
+		if len(named) == 0 {
+			return nil
+		}
+		sort.Strings(named)
+	}
+
+	// The home is opened once, by the same probe as a project, with symlinks refused. A home this
+	// process cannot open, such as root's when osqueryi runs as a user, would otherwise produce
+	// one row per client list, each saying the list could not be read; one row says what an
+	// operator needs, that the account was not inspected. mcp_servers makes the same check.
+	//
+	// Where the home is stored also decides which projects count as stored elsewhere. A home on a
+	// network filesystem, as in many managed fleets, is where its user works, and its client lists
+	// are read there anyway, so its projects on that kind of filesystem are read too.
+	homeStorage := fsscan.ClassifyError(seams.ProbeProject(home, "."))
+	switch homeStorage {
+	case fsscan.ClassNone, fsscan.ClassNetworkFilesystem, fsscan.ClassUserspaceFilesystem:
+	default:
+		note(Warning{Code: WarnHomeUnreadable, Class: homeStorage})
+		return out
+	}
+
+	collector := devclients.NewCollector(home, devclients.MaxProjects)
+	// Projects, and .code-workspace files, stored somewhere other than this machine's disk,
+	// counted by the class that said so: a cloud provider's folder or content, a network
+	// filesystem or a userspace one.
+	storedElsewhere := map[fsscan.ErrClass]int{}
+	if pathFilter != nil {
+		// A named path goes through the same containment and caps a recorded one does.
+		for _, path := range named {
+			collector.Add(path, devclients.OriginQuery, false)
+		}
+	} else if !scan.AddRecordedProjects(ctx, account, homeStorage, deadline, collector,
+		storedElsewhere, note) {
+		return out
+	}
+
+	refusals := collector.Refusals()
+	if refusals.Outside > 0 {
+		note(Warning{Code: WarnProjectOutsideHome, Count: refusals.Outside})
+	}
+	if refusals.Remote > 0 {
+		note(Warning{Code: WarnProjectRemoteOrigin, Count: refusals.Remote})
+	}
+	if refusals.Malformed > 0 {
+		note(Warning{Code: WarnProjectMalformed, Count: refusals.Malformed})
+	}
+	if refusals.Truncated {
+		note(Warning{Code: WarnProjectListTruncated, Count: len(collector.Projects()),
+			Limit: devclients.MaxProjects})
+	}
+
+	// Sorted by path, so the row order depends on the filesystem rather than on which client
+	// recorded a project first.
+	projects := append([]devclients.Project(nil), collector.Projects()...)
+	sort.Slice(projects, func(i, j int) bool { return projects[i].Rel < projects[j].Rel })
+	var used Limits
+	observed := 0
+	// Project directories that exist and could not be opened, counted by why, so a directory
+	// macOS denies without Full Disk Access is one count rather than a row for each source file
+	// that was never reached.
+	dirUnreadable := map[fsscan.ErrClass]int{}
+	for _, project := range projects {
+		// The checks run in order of cost, each at the first point it can be answered. The
+		// cloud-folder rule is a string comparison on the recorded path.
+		if seams.UnderCloudStorage(project.Rel) {
+			storedElsewhere[fsscan.ClassCloudPlaceholder]++
+			continue
+		}
+		if !fsscan.BudgetRemains(ctx, deadline) {
+			note(Warning{Code: budgetCode(ctx)})
+			break
+		}
+		// One directory open per project. A network mount is decided here, before any file in
+		// it is opened. A missing or symlinked directory is skipped too, with the same silence
+		// the file reads would give it, and any other failure to open it is counted once by
+		// class rather than left for each read.
+		switch storage := fsscan.ClassifyError(seams.ProbeProject(home, project.Rel)); {
+		// A directory a provider holds, which on Windows the probe reports from its reparse
+		// point, is counted with the cloud folders rather than as unreadable.
+		case storage == fsscan.ClassCloudPlaceholder:
+			storedElsewhere[storage]++
+			continue
+		case storage == fsscan.ClassNetworkFilesystem && homeStorage != storage:
+			storedElsewhere[storage]++
+			continue
+		case storage == fsscan.ClassUserspaceFilesystem && homeStorage != storage:
+			storedElsewhere[storage]++
+			continue
+		case storage == fsscan.ClassAbsent, storage == fsscan.ClassRefusedPath:
+			continue
+		case storage != fsscan.ClassNone && storage != fsscan.ClassNetworkFilesystem &&
+			storage != fsscan.ClassUserspaceFilesystem:
+			dirUnreadable[storage]++
+			continue
+		}
+		files := make([]sourceFile[F], len(scan.Files))
+		stopped, partial := false, false
+		for index, file := range scan.Files {
+			// Checked before each file rather than each project, so one project's second file
+			// is not read after the budget has run out. What the first file yielded is still
+			// listed, marked incomplete, because the project's other file was not read.
+			if !fsscan.BudgetRemains(ctx, deadline) {
+				note(Warning{Code: budgetCode(ctx)})
+				stopped, partial = true, index > 0
+				break
+			}
+			files[index] = scan.readSource(home, owner, homeStorage, project, file)
+			if files[index].cloudStored {
+				break
+			}
+		}
+		cloudStored := false
+		for _, file := range files {
+			cloudStored = cloudStored || file.cloudStored
+		}
+		if cloudStored {
+			// A source file whose content is not on this disk: the project is stored with its
+			// provider, and a partial listing from the other file would misdescribe it.
+			storedElsewhere[fsscan.ClassCloudPlaceholder]++
+			continue
+		}
+		// One file refused as a symbolic link beside a readable other file: the readable file's
+		// rows are published, marked incomplete, with a finding naming the refused file. Without
+		// it, go.sum rows beside a refused go.mod would read as versions go.mod does not require.
+		// A scanner that reports every refused link needs no sibling.
+		for index := range files {
+			if !files[index].linkRefused {
+				continue
+			}
+			report := scan.ReportRefusedLink
+			for other := range files {
+				report = report || (other != index &&
+					(files[other].present || len(files[other].findings) > 0))
+			}
+			if report {
+				files[index].findings = append(files[index].findings, Warning{Code: WarnSourceLinkRefused})
+			}
+		}
+		// A related file at the root that is only counted, such as a go.work: counted whether or
+		// not the root has the files read, since without them the project would look as if it
+		// had nothing to list.
+		if !stopped && scan.Observe != nil {
+			if !fsscan.BudgetRemains(ctx, deadline) {
+				note(Warning{Code: budgetCode(ctx)})
+				stopped = true
+			} else if scan.Observe(home, homeStorage, project.Rel) {
+				observed++
+			}
+		}
+		rows := scan.projectRows(home, project, files)
+		if partial {
+			for index := range rows {
+				rows[index].ScanComplete = false
+			}
+		}
+		size := scan.outputBytes(rows, account)
+		if used.Rows+scan.listedRows(rows) > remaining.Rows || used.Bytes+size > remaining.Bytes {
+			// Keep what fits, report the limit that was reached, and stop. The kept rows of this
+			// project are marked incomplete; the rows of projects before it are unchanged.
+			room := Limits{Rows: remaining.Rows - used.Rows, Bytes: remaining.Bytes - used.Bytes}
+			kept, byRows, byBytes := scan.keepListedRows(rows, room, account)
+			out = append(out, kept...)
+			if byRows {
+				note(Warning{Code: WarnRowLimitInHome, Limit: int64(limits.Rows)})
+			}
+			if byBytes {
+				note(Warning{Code: WarnOutputSizeInHome, Limit: int64(limits.Bytes)})
+			}
+			break
+		}
+		used.Rows += scan.listedRows(rows)
+		used.Bytes += size
+		out = append(out, rows...)
+		if stopped {
+			break
+		}
+	}
+	// Counted rather than listed, like projects outside the home: where a project is stored
+	// defines what a table reads, so these leave scan_complete alone.
+	for _, stored := range []struct {
+		class fsscan.ErrClass
+		code  Code
+	}{
+		{fsscan.ClassCloudPlaceholder, WarnProjectInCloudStorage},
+		{fsscan.ClassNetworkFilesystem, WarnProjectOnNetworkFS},
+		{fsscan.ClassUserspaceFilesystem, WarnProjectOnUserspaceFS},
+	} {
+		if count := storedElsewhere[stored.class]; count > 0 {
+			note(Warning{Code: stored.code, Count: count})
+		}
+	}
+	if observed > 0 {
+		note(Warning{Code: scan.ObserveCode, Count: observed})
+	}
+	classes := make([]fsscan.ErrClass, 0, len(dirUnreadable))
+	for class := range dirUnreadable {
+		classes = append(classes, class)
+	}
+	sort.Slice(classes, func(i, j int) bool { return classes[i] < classes[j] })
+	for _, class := range classes {
+		note(Warning{Code: WarnProjectDirUnreadable, Count: dirUnreadable[class], Class: class})
+	}
+	return out
+}
+
+// projectRows turns a project's parsed files into rows: the table's listed rows, followed by the
+// findings about each file in order, one diagnostic row each. A finding about any file marks
+// every listed row for the project incomplete, because each row's columns can come from several
+// files. A file that is absent is not a finding: a project with no go.sum has rows with empty
+// go.sum columns, and they are complete.
+func (scan Scanner[E, P, F]) projectRows(home string, project devclients.Project,
+	files []sourceFile[F]) []Row[E, P] {
+	values := make([]F, len(files))
+	complete, findings := true, 0
+	for index, file := range files {
+		values[index] = file.value
+		if len(file.findings) > 0 {
+			complete = false
+			findings += len(file.findings)
+		}
+	}
+	listed := scan.Build(project, values)
+	rows := make([]Row[E, P], 0, len(listed)+findings)
+	for _, r := range listed {
+		r.Home, r.ProjectPath, r.ScanComplete = home, project.Abs, complete
+		rows = append(rows, r)
+	}
+	for index, file := range files {
+		for _, w := range file.findings {
+			rows = append(rows, Row[E, P]{Home: home, ProjectPath: project.Abs,
+				SourceFile: scan.Files[index], Warning: w})
+		}
+	}
+	return rows
+}

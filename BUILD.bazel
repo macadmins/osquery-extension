@@ -58,6 +58,7 @@ go_library(
         "//tables/puppet",
         "//tables/socpower",
         "//tables/sofa",
+        "//tables/terraform_providers",
         "//tables/thermalthrottling",
         "//tables/touchid",
         "//tables/unifiedlog",

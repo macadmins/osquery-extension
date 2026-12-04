@@ -27,6 +27,7 @@ import (
 	"github.com/macadmins/osquery-extension/tables/puppet"
 	"github.com/macadmins/osquery-extension/tables/socpower"
 	"github.com/macadmins/osquery-extension/tables/sofa"
+	terraformproviders "github.com/macadmins/osquery-extension/tables/terraform_providers"
 	"github.com/macadmins/osquery-extension/tables/thermalthrottling"
 	"github.com/macadmins/osquery-extension/tables/touchid"
 	"github.com/macadmins/osquery-extension/tables/unifiedlog"
@@ -106,6 +107,11 @@ func main() {
 			"go_modules", gomodules.GoModulesColumns(),
 			func(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
 				return gomodules.GoModulesGenerate(ctx, queryContext, *flSocketPath)
+			}))
+		plugins = append(plugins, newTable(
+			"terraform_providers", terraformproviders.TerraformProvidersColumns(),
+			func(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
+				return terraformproviders.TerraformProvidersGenerate(ctx, queryContext, *flSocketPath)
 			}))
 	}
 
