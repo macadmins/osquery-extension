@@ -1,0 +1,37 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "projectscan",
+    srcs = [
+        "home.go",
+        "limits.go",
+        "lists.go",
+        "named.go",
+        "read.go",
+        "row.go",
+        "scan.go",
+        "seams.go",
+        "warnings.go",
+    ],
+    importpath = "github.com/macadmins/osquery-extension/pkg/projectscan",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/devclients",
+        "//pkg/fsscan",
+        "//pkg/redact",
+        "//pkg/utils",
+        "@com_github_osquery_osquery_go//plugin/table",
+    ],
+)
+
+go_test(
+    name = "projectscan_test",
+    srcs = ["projectscan_test.go"],
+    embed = [":projectscan"],
+    deps = [
+        "//pkg/devclients",
+        "//pkg/fsscan",
+        "//pkg/testutil",
+        "//pkg/utils",
+    ],
+)

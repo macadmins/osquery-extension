@@ -174,7 +174,7 @@ An invalid version in `go.mod` is not dropped on its own: the parser rejects the
 
 ### Warning codes
 
-Every warning row holds one sentence from a fixed list in `warnings.go`, followed by details in brackets, such as `[count=4]` or `[reason=denied]`. The code names below are the identifiers this documentation and the source use; the column publishes the sentence, so a query selects a kind of warning with `LIKE` on the sentence's opening words, or on the `go.mod:`/`go.sum:` prefix. Every warning row reads `scan_complete = 0`.
+Every warning row holds one sentence from a fixed list, in `warnings.go` and in `pkg/projectscan/warnings.go` for the findings the scan shares with other tables, followed by details in brackets, such as `[count=4]` or `[reason=denied]`. The code names below are the identifiers this documentation and the source use; the column publishes the sentence, so a query selects a kind of warning with `LIKE` on the sentence's opening words, or on the `go.mod:`/`go.sum:` prefix. Every warning row reads `scan_complete = 0`.
 
 The terms the sentences use:
 
@@ -223,12 +223,12 @@ The terms the sentences use:
 | `row_limit_reached_during_home` | the query reached the number of module rows this table returns part way through this account, so some of its modules are not listed | `limit=` |
 | `output_size_reached_during_home` | the query reached the number of bytes this table returns part way through this account, so some of its modules are not listed | `limit=`, in bytes |
 
-**About a `project_path` the query names.** Only a query with a `project_path` equality constraint gets these, one for each named path no row matches as published. `project_path` holds the named path exactly as the query wrote it. A user's inventory is not described by them, so the incomplete-inventory query above is for a query with no `project_path` constraint.
+**About a `project_path` the query names.** Only a query with a `project_path` equality constraint gets these, one for each named path no row matches as published. `project_path` holds the named path exactly as the query wrote it. A user's inventory is not described by them, so the incomplete-inventory query above is for a query with no `project_path` constraint. If the scan stops before it reads any account, because osquery cannot be reached, its `users` table cannot be read, or the query is cancelled first, that warning is reported once for each named path, with the path as the query wrote it as `project_path`, so the constraint does not filter it out; it does not say whether the path is inside any home.
 
 | Code | Sentence | Details |
 | --- | --- | --- |
 | `project_path_not_published_form` | the project_path this query names is not written as project_path publishes it, an absolute path with no trailing separator and no . or .. component, so no row can match it and nothing was read for it | none; `user` is empty, or each user a `user` constraint names |
-| `project_path_without_rows` | no module row matches the project_path this query names, which is inside this account's home: the directory has no go.mod or go.sum, or its module files were not read; the same query without the project_path constraint shows any warning about it | none |
+| `project_path_without_rows` | no module row matches the project_path this query names, which is inside this account's home: the directory has no go.mod or go.sum, or its module files were not read; if a client records the directory as a project, the same query without the project_path constraint shows any warning about it | none |
 | `project_path_outside_scanned_homes` | the project_path this query names is not inside the home of any account this query scanned, so nothing was read for it | none; `user` is empty, or each user a `user` constraint names |
 
 **About a user that was not scanned.** `project_path` is empty, and the user has no module rows. The exception is `roster_account_unnamed`, which a constrained query receives under each user it asked about, whether or not that user was scanned, because the account the roster could not name may be any of them.

@@ -13,6 +13,7 @@ go_library(
     deps = [
         "//pkg/devclients",
         "//pkg/fsscan",
+        "//pkg/projectscan",
         "//pkg/redact",
         "//pkg/utils",
         "@com_github_osquery_osquery_go//plugin/table",
@@ -31,11 +32,13 @@ go_test(
         "parse_test.go",
         "refusal_unix_test.go",
         "refusal_windows_test.go",
+        "scan_test.go",
     ],
     embed = [":go_modules"],
     deps = [
         "//pkg/devclients",
         "//pkg/fsscan",
+        "//pkg/projectscan",
         "//pkg/testutil",
         "//pkg/utils",
         "@com_github_osquery_osquery_go//plugin/table",
