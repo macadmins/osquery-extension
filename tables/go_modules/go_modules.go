@@ -29,13 +29,10 @@ package go_modules
 
 import (
 	"context"
-	"path/filepath"
-	"runtime"
-	"strings"
 
 	"github.com/osquery/osquery-go/plugin/table"
 
-	"github.com/macadmins/osquery-extension/pkg/redact"
+	"github.com/macadmins/osquery-extension/pkg/projectscan"
 	"github.com/macadmins/osquery-extension/pkg/utils"
 )
 
@@ -96,17 +93,8 @@ func GoModulesGenerate(ctx context.Context, queryContext table.QueryContext,
 // error for the query rather than ending the extension process.
 func generate(ctx context.Context, queryContext table.QueryContext,
 	clienter utils.OsqueryClienter) ([]map[string]string, error) {
-	userFilter := utils.EqualityConstraints(queryContext, "user")
-	// `user = ''` selects the rows that belong to no account, which only a full scan produces.
-	if _, wantsAccountlessRows := userFilter[""]; wantsAccountlessRows {
-		userFilter = nil
-	}
-	pathFilter := utils.EqualityConstraints(queryContext, "project_path")
-	// `project_path = ''` selects the user rows, which only a full scan produces.
-	if _, wantsUserRows := pathFilter[""]; wantsUserRows {
-		pathFilter = nil
-	}
-	found := discoverAll(ctx, clienter, userFilter, pathFilter)
+	userFilter, pathFilter := projectscan.Filters(queryContext)
+	found := scanner.DiscoverAll(ctx, clienter, userFilter, pathFilter)
 	rows := make([]map[string]string, 0, len(found))
 	for _, r := range found {
 		rows = append(rows, publish(r))
@@ -124,85 +112,27 @@ var (
 
 // publish converts a row to the strings osquery receives, applying each column's rule.
 func publish(r row) map[string]string {
-	userID, _ := utils.PublishedUserID(r.UserID)
 	// The module columns are published as parsed. Every value passed the Go module grammar,
 	// which admits no space or `=`, and a value containing a known credential format was
-	// dropped at parse time (credentialFree in parse.go).
-	return map[string]string{
-		// `user` is not constrained. osquery supplies it, it is the join key, and a grammar
-		// here would break the column every realistic query filters on.
-		"user":                 r.User,
-		"uid":                  utils.PublishedUID(r.UID),
-		"user_id":              userID,
-		"project_path":         publishedProjectPath(r),
-		"project_module":       r.ProjectModule,
-		"go_directive":         r.GoDirective,
-		"toolchain_directive":  r.Toolchain,
-		"module_path":          r.Entry.Path,
-		"version":              r.Entry.Version,
-		"mod_relationship":     closedValue(r.Entry.ModRelationship, allowedModRelationships),
-		"module_hash_recorded": utils.BoolToIntString(r.Entry.ModuleHashRecorded),
-		"module_hash":          publishedHash(r.Entry.ModuleHash),
-		"go_mod_hash_recorded": utils.BoolToIntString(r.Entry.GoModHashRecorded),
-		"go_mod_hash":          publishedHash(r.Entry.GoModHash),
-		"replace_module":       r.Entry.ReplaceModule,
-		"replace_version":      r.Entry.ReplaceVersion,
-		"replace_local":        utils.BoolToIntString(r.Entry.ReplaceLocal),
-		"scan_complete":        utils.BoolToIntString(r.ScanComplete),
-		"warning":              publishedWarning(r),
-	}
-}
-
-// publishedProjectPath is the project_path column of a row: a path a project_path constraint
-// named, as the query wrote it, or a discovered path under publishedPath's rule. A named path is
-// the query writer's own text, not a byte any scanned account chose.
-func publishedProjectPath(r row) string {
-	if r.NamedPath {
-		return r.ProjectPath
-	}
-	return publishedPath(r.ProjectPath, r.Home)
-}
-
-// namedPathForm reports whether a path a project_path constraint names is in the form
-// project_path publishes -- absolute and clean -- and whether redaction would change it. A path
-// that fails either test cannot equal any published project_path.
-func namedPathForm(path string) (publishedForm, redacted bool) {
-	// On Windows project_path never starts with two separators: a drive path recorded with a
-	// `\\?\` or `\\.\` prefix is published without it, and a UNC path is never read.
-	doubleSeparator := runtime.GOOS == "windows" &&
-		(strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//"))
-	publishedForm = filepath.IsAbs(path) && filepath.Clean(path) == path && !doubleSeparator
-	return publishedForm, redact.Secret(redact.Path(path)) != path
-}
-
-// publishedPath applies the project path's rule: redacted, and emptied unless it is absolute,
-// already clean, and inside the home it was found in. A directory-name grammar is impossible
-// because users name their directories; these are the ways the column could be wrong rather
-// than merely unwelcome.
-func publishedPath(path, home string) string {
-	if path == "" {
-		return ""
-	}
-	if home == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return ""
-	}
-	rel, err := filepath.Rel(home, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	return redact.Secret(redact.Path(path))
-}
-
-// publishedWarning renders a diagnostic row's warning. A finding about one module file is
-// prefixed with that file's name and a colon, such as "go.sum: ", so a query can select the
-// findings about one file with `warning LIKE 'go.sum:%'`. The name comes from a closed set.
-func publishedWarning(r row) string {
-	rendered := r.Warning.render()
-	file := closedValue(r.SourceFile, allowedSourceFiles)
-	if rendered == "" || file == "" {
-		return rendered
-	}
-	return file + ": " + rendered
+	// dropped at parse time (credentialFree in parse.go). The columns every table of this kind
+	// shares -- the account, the project path, scan_complete and the warning -- follow the
+	// rules in projectscan.PublishBase.
+	published := projectscan.PublishBase(r, warnSentences, allowedSourceFiles)
+	published["project_module"] = r.Project.ProjectModule
+	published["go_directive"] = r.Project.GoDirective
+	published["toolchain_directive"] = r.Project.Toolchain
+	published["module_path"] = r.Entry.Path
+	published["version"] = r.Entry.Version
+	published["mod_relationship"] = projectscan.ClosedValue(r.Entry.ModRelationship,
+		allowedModRelationships)
+	published["module_hash_recorded"] = utils.BoolToIntString(r.Entry.ModuleHashRecorded)
+	published["module_hash"] = publishedHash(r.Entry.ModuleHash)
+	published["go_mod_hash_recorded"] = utils.BoolToIntString(r.Entry.GoModHashRecorded)
+	published["go_mod_hash"] = publishedHash(r.Entry.GoModHash)
+	published["replace_module"] = r.Entry.ReplaceModule
+	published["replace_version"] = r.Entry.ReplaceVersion
+	published["replace_local"] = utils.BoolToIntString(r.Entry.ReplaceLocal)
+	return published
 }
 
 // publishedHash returns a go.sum hash if it is in the form the parser accepted, and ""
@@ -213,12 +143,4 @@ func publishedHash(hash string) string {
 		return ""
 	}
 	return hash
-}
-
-// closedValue returns value if it is in allowed, and "" otherwise.
-func closedValue(value string, allowed map[string]struct{}) string {
-	if _, ok := allowed[value]; ok {
-		return value
-	}
-	return ""
 }
