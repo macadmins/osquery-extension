@@ -57,6 +57,9 @@ type moduleEntry struct {
 	ReplaceLocal   bool
 }
 
+// Listed reports whether the entry names a module, which a diagnostic row's does not.
+func (entry moduleEntry) Listed() bool { return entry.Path != "" }
+
 // parseResult is what one file yielded.
 type parseResult struct {
 	Entries []moduleEntry
