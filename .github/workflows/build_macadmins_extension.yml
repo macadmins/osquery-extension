@@ -1,16 +1,39 @@
 name: Build MacAdmins OSQuery Extension (Manual)
 
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full commit SHA to build from the selected branch's history
+        required: false
+        type: string
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
 
     steps:
-    - name: Checkout osquery repo repo
+    - name: Checkout release source
+      id: checkout
       uses: actions/checkout@v6
       with:
+        ref: ${{ inputs.source_sha || github.sha }}
         fetch-depth: 0
+
+    - name: Verify requested release source
+      if: ${{ inputs.source_sha != '' }}
+      env:
+        REQUESTED_SHA: ${{ inputs.source_sha }}
+        CHECKED_OUT_SHA: ${{ steps.checkout.outputs.commit }}
+      run: |
+        if [[ ! "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ || "$REQUESTED_SHA" != "$CHECKED_OUT_SHA" ]]; then
+          echo "::error::The release source must be a full commit SHA."
+          exit 1
+        fi
+        git merge-base --is-ancestor "$CHECKED_OUT_SHA" "$GITHUB_SHA" || {
+          echo "::error::The release source must be in the selected branch's history."
+          exit 1
+        }
 
     - name: Set up Go
       uses: actions/setup-go@v6
@@ -53,6 +76,7 @@ jobs:
       with:
         name: v${{env.VERSION}}
         tag_name: v${{env.VERSION}}
+        target_commitish: ${{ steps.checkout.outputs.commit }}
         draft: false
         prerelease: false
         token: ${{ secrets.GITHUB_TOKEN }}
