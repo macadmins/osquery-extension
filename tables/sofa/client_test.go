@@ -1,84 +1,32 @@
 package sofa
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "embed"
 
-	"github.com/macadmins/osquery-extension/pkg/utils"
 	"github.com/stretchr/testify/assert"
 )
 
 //go:embed test_data.json
 var testData []byte
 
-//go:embed test_etag.txt
-var testEtag []byte
-
-const (
-	testCacheFile = "testCache.json"
-	testEtagFile  = "testetag.txt"
-)
-
 func setupTestServer() *httptest.Server {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		etag := `W/"123456789"`
-		w.Header().Set("ETag", etag)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", "feed-v1")
 		w.Write(testData) //nolint:errcheck
-	})
-
-	server := httptest.NewServer(handler)
-
-	return server
-}
-
-func setup() (server *httptest.Server) {
-	server = setupTestServer()
-	return server
-}
-
-func teardown(server *httptest.Server) {
-	server.Close()
-	removeTestFiles()
-}
-
-func removeTestFiles() {
-	_ = os.Remove(testCacheFile)
-	_ = os.Remove(testEtagFile)
-}
-
-func TestDownloadFile(t *testing.T) {
-	server := setup()
-	defer teardown(server)
-
-	cacheDir := t.TempDir()
-
-	client, err := NewSofaClient(
-		WithURL(server.URL),
-		WithCacheDir(cacheDir),
-		WithUserAgent("test"),
-	)
-
-	assert.NoError(t, err)
-
-	// Define a temporary file path for the test
-	tempFile := filepath.Join(cacheDir, "temp.txt")
-
-	// Call the method under test
-	err = client.downloadFile(server.URL, tempFile)
-
-	// Assert that no error occurred
-	assert.NoError(t, err)
-
-	// Check that the file was created
-	_, err = os.Stat(tempFile)
-	assert.NoError(t, err)
+	}))
 }
 
 func TestUnmarshalJSON(t *testing.T) {
@@ -114,253 +62,138 @@ func TestUnmarshalJSON(t *testing.T) {
 	}
 }
 
-func TestWithUserAgent(t *testing.T) {
+func TestSOFACacheRevalidatesOnlySuccessfulResponses(t *testing.T) {
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "Foo/2.0", r.Header.Get("User-Agent"))
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "test agent", r.UserAgent())
+		switch requests.Add(1) {
+		case 1:
+			assert.Empty(t, r.Header.Get("If-None-Match"))
+			w.Header().Set("ETag", "feed-v1")
+			w.Write(testData) //nolint:errcheck
+		case 2:
+			assert.Equal(t, "feed-v1", r.Header.Get("If-None-Match"))
+			w.Header().Set("ETag", "feed-v2")
+			w.Write([]byte("{}")) //nolint:errcheck
+		case 3:
+			assert.Equal(t, "feed-v1", r.Header.Get("If-None-Match"))
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			t.Error("unexpected feed request")
+		}
 	}))
-	path := t.TempDir()
-	client, err := NewSofaClient(WithUserAgent("Foo/2.0"), WithCacheDir(path))
-	assert.NoError(t, err)
-	assert.Equal(t, "Foo/2.0", client.userAgent)
+	defer server.Close()
 
-	err = client.downloadFile(server.URL, path+"/test.txt")
-	assert.NoError(t, err)
-}
-
-func TestLoacCachedEtag(t *testing.T) {
-	// Create a temporary file
-	tempEtagFile, err := os.CreateTemp("", "test")
-	assert.NoError(t, err)
-	defer func() {
-		assert.NoError(t, os.Remove(tempEtagFile.Name()))
-	}()
-
-	// Write the etag to the etag file
-	err = os.WriteFile(tempEtagFile.Name(), testEtag, 0644)
-	assert.NoError(t, err)
-
-	// Create a SofaClient
-	client := &SofaClient{
-		etagFile: tempEtagFile.Name(),
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte("legacy sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewSofaClient(WithURL(server.URL), WithHTTPClient(server.Client()),
+		WithUserAgent("test agent"), WithLocalCache(legacyPath, legacyPath))
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// Call the method under test
-	etag, err := client.loadCachedEtag()
+	root, err := client.downloadSofaJSON(t.Context())
 	assert.NoError(t, err)
+	assert.NotEmpty(t, root.OSVersions)
+	cached, err := client.downloadSofaJSON(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, root, cached)
+	assert.EqualValues(t, 1, requests.Load())
 
-	// Assert that the etag was loaded correctly
-	assert.Equal(t, "W/\"123456789\"", etag)
+	client.cache.expires = time.Time{}
+	_, err = client.downloadSofaJSON(t.Context())
+	assert.ErrorContains(t, err, "no OS versions")
+	revalidated, err := client.downloadSofaJSON(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, root, revalidated)
+
+	legacy, err := os.ReadFile(legacyPath)
+	assert.NoError(t, err)
+	assert.Equal(t, "legacy sentinel", string(legacy))
 }
 
-func TestGetEtag(t *testing.T) {
-	server := setup()
-	defer teardown(server)
+func TestSOFAFeedSeparatesEndpointsAndRejectsRedirects(t *testing.T) {
+	source := setupTestServer()
+	defer source.Close()
+	var redirectRequests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectRequests.Add(1)
+		w.Write(testData) //nolint:errcheck
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("If-None-Match"))
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
 
-	// Create a SofaClient
-	client := &SofaClient{
-		endpoint:   server.URL,
-		httpClient: http.DefaultClient,
+	first, err := NewSofaClient(WithUserAgent("test"), WithURL(source.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = first.downloadSofaJSON(t.Context())
+	assert.NoError(t, err)
+	second, err := NewSofaClient(WithUserAgent("test"), WithURL(redirect.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = second.downloadSofaJSON(t.Context())
+	assert.ErrorContains(t, err, "HTTP 302")
+	assert.Zero(t, redirectRequests.Load())
+}
+
+func TestSOFAFeedBodyLimits(t *testing.T) {
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err := io.Copy(gz, strings.NewReader(strings.Repeat("x", maxFeedBytes+1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	// Call the method under test
-	etag, err := client.getEtag()
-	assert.NoError(t, err)
-
-	// Assert that the etag was returned correctly
-	assert.Equal(t, "W/\"123456789\"", etag)
-}
-
-func TestSaveEtag(t *testing.T) {
-	// Create a temporary file
-	tempEtagFile, err := os.CreateTemp("", "test")
-	assert.NoError(t, err)
-	defer func() {
-		assert.NoError(t, os.Remove(tempEtagFile.Name()))
-	}()
-
-	// Create a SofaClient
-	client := &SofaClient{
-		etagFile:   tempEtagFile.Name(),
-		remoteEtag: "W/\"123456789\"",
-		httpClient: http.DefaultClient,
+	for _, tc := range []struct {
+		name      string
+		body      io.Reader
+		encoding  string
+		wantError string
+	}{
+		{"compressed size limit", &compressed, "gzip", "size limit"},
+		{"plain size limit", strings.NewReader(strings.Repeat("x", maxFeedBytes+1)), "", "size limit"},
+		{"invalid gzip header", strings.NewReader("invalid gzip"), "gzip", "opening SOFA gzip response"},
+		{"unknown encoding", strings.NewReader(""), "br", "unsupported SOFA response encoding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := readFeedBody(&http.Response{
+				Body:   io.NopCloser(tc.body),
+				Header: http.Header{"Content-Encoding": {tc.encoding}},
+			})
+			assert.ErrorContains(t, err, tc.wantError)
+			assert.Empty(t, data)
+		})
 	}
-
-	// Call the method under test
-	err = client.saveEtag()
-	assert.NoError(t, err)
-
-	// Read the etag file
-	etagData, err := os.ReadFile(client.etagFile)
-	assert.NoError(t, err)
-
-	// Assert that the etag was saved correctly
-	assert.Equal(t, "W/\"123456789\"", string(etagData))
 }
 
-func TestLoadCachedData(t *testing.T) {
-	// Create a temporary file
-	tempCacheFile, err := os.CreateTemp("", "test")
-	assert.NoError(t, err)
-	defer func() {
-		assert.NoError(t, os.Remove(tempCacheFile.Name()))
-	}()
-
-	// Write the data to the cache file
-	err = os.WriteFile(tempCacheFile.Name(), testData, 0644)
-	assert.NoError(t, err)
-
-	// Create a SofaClient
-	client := &SofaClient{
-		cacheFile: tempCacheFile.Name(),
+func TestDeploymentSOFAFeedURL(t *testing.T) {
+	t.Setenv(feedURLSetting, "https://mirror.example.test/sofa.json")
+	client, err := NewSofaClient(WithUserAgent("test"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	assert.Equal(t, "https://mirror.example.test/sofa.json", client.endpoint)
 
-	var expectedRoot Root
-	err = json.Unmarshal(testData, &expectedRoot)
-	assert.NoError(t, err)
-
-	// Call the method under test
-	data, err := client.loadCachedData()
-	assert.NoError(t, err)
-
-	// Assert that the data was loaded correctly
-	assert.Equal(t, expectedRoot, data)
-}
-
-func TestCacheValid(t *testing.T) {
-	server := setup()
-	defer teardown(server)
-	// Create a temporary file
-	tempCacheFile, err := os.CreateTemp("", "test")
-	assert.NoError(t, err)
-	defer func() {
-		assert.NoError(t, os.Remove(tempCacheFile.Name()))
-	}()
-
-	tempEtagFile, err := os.CreateTemp("", "test")
-	assert.NoError(t, err)
-	defer func() {
-		assert.NoError(t, os.Remove(tempEtagFile.Name()))
-	}()
-
-	// Create a SofaClient
-	client := &SofaClient{
-		endpoint:   server.URL,
-		cacheFile:  tempCacheFile.Name(),
-		etagFile:   tempEtagFile.Name(),
-		httpClient: http.DefaultClient,
+	for _, endpoint := range []string{
+		"http://mirror.example.test/sofa.json",
+		"https://user:pass@mirror.example.test/sofa.json",
+		"https://mirror.example.test/sofa.json?token=secret",
+	} {
+		t.Setenv(feedURLSetting, endpoint)
+		_, err := NewSofaClient(WithUserAgent("test"))
+		assert.Error(t, err)
 	}
-
-	// Download the data files
-	err = client.downloadData()
-	assert.NoError(t, err)
-
-	// Write the etag to the etag file
-	err = os.WriteFile(client.etagFile, testEtag, 0644)
-	assert.NoError(t, err)
-
-	// Call the method under test
-	valid, err := client.cacheValid()
-	// Assert that no error occurred
-	assert.NoError(t, err)
-
-	// Assert that the cache is valid
-	assert.True(t, valid)
-
-}
-
-func TestDownloadData(t *testing.T) {
-	server := setup()
-	defer teardown(server)
-
-	cacheDir := t.TempDir()
-
-	// Create a SofaClient
-	client := &SofaClient{
-		endpoint:   server.URL,
-		httpClient: http.DefaultClient,
-		cacheDir:   cacheDir,
-	}
-
-	err := client.createCacheDir()
-	assert.NoError(t, err)
-
-	client.setCachePaths()
-
-	// Call the method under test
-	err = client.downloadData()
-
-	// Assert that no error occurred
-	assert.NoError(t, err)
-	assert.True(t, utils.FileExists(utils.OSFileSystem{}, client.cacheFile))
-
-	// Check that the file was created
-	_, err = os.Stat(client.cacheFile)
-	assert.NoError(t, err)
-}
-
-func TestNewSofaClient(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-	assert.Equal(t, SofaV1URL, client.endpoint)
-	assert.NotNil(t, client.httpClient)
-}
-
-func TestWithHTTPClient(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithHTTPClient(&http.Client{}), WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-	assert.NotNil(t, client.httpClient)
-}
-
-func TestWithEndpoint(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithURL("http://example.com"), WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-	assert.Equal(t, "http://example.com", client.endpoint)
-}
-
-func TestSetCachePaths(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-
-	client.setCachePaths()
-
-	assert.NotEmpty(t, client.cacheFile)
-	assert.NotEmpty(t, client.etagFile)
-}
-
-func TestWithCacheDir(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-	defer os.Remove(client.cacheDir) //nolint:errcheck
-
-	client.setCachePaths()
-
-	assert.NotEmpty(t, client.cachePath("test"))
-}
-
-func TestEtagPath(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-
-	client.setCachePaths()
-
-	assert.NotEmpty(t, client.etagPath("test"))
-}
-
-func TestCreateCacheDir(t *testing.T) {
-	cacheDir := t.TempDir()
-	client, err := NewSofaClient(WithCacheDir(cacheDir), WithUserAgent("test"))
-	assert.NoError(t, err)
-
-	err = client.createCacheDir()
-	assert.NoError(t, err)
-
-	assert.DirExists(t, client.cacheDir)
 }
 
 func TestBuildUserAgent(t *testing.T) {
