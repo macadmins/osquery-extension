@@ -26,7 +26,6 @@ go_test(
     embed = [":sofa"],
     embedsrcs = [
         "test_data.json",
-        "test_etag.txt",
     ],
     deps = [
         "//pkg/utils",

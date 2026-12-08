@@ -2,13 +2,15 @@ package sofa
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
-	"path"
 	"strings"
 	"time"
 
@@ -17,17 +19,35 @@ import (
 
 const SofaV1URL = "https://sofafeed.macadmins.io/v1/macos_data_feed.json"
 
+const (
+	feedURLSetting = "MACADMINS_SOFA_FEED_URL"
+	feedTimeout    = 10 * time.Second
+	feedCacheTTL   = 5 * time.Minute
+	maxFeedBytes   = 8 << 20
+)
+
 type SofaClient struct {
 	endpoint   string
 	httpClient *http.Client
-	localEtag  string
-	remoteEtag string
-	cacheFile  string
-	cacheDir   string
-	etagFile   string
 	userAgent  string
-	fs         utils.FileSystem
+	cache      *feedCache
 }
+
+// Keep one validated response per cache. A channel serializes refreshes and lets
+// queries stop waiting when their context is cancelled.
+type feedCache struct {
+	refresh  chan struct{}
+	endpoint string
+	etag     string
+	data     []byte
+	expires  time.Time
+}
+
+func newFeedCache() *feedCache {
+	return &feedCache{refresh: make(chan struct{}, 1)}
+}
+
+var sharedFeedCache = newFeedCache()
 
 type SofaTime time.Time
 
@@ -57,11 +77,10 @@ func (t *SofaTime) UnmarshalJSON(b []byte) (err error) {
 	return nil
 }
 
-func WithLocalCache(cacheFile, etagFile string) Option {
-	return func(s *SofaClient) {
-		s.cacheFile = cacheFile
-		s.etagFile = etagFile
-	}
+// WithLocalCache is retained for compatibility with callers of the Go API.
+// Deprecated: SOFA no longer uses on-disk cache files.
+func WithLocalCache(_, _ string) Option {
+	return func(*SofaClient) {}
 }
 
 func WithUserAgent(userAgent string) Option {
@@ -70,15 +89,17 @@ func WithUserAgent(userAgent string) Option {
 	}
 }
 
-func WithCacheDir(cacheDir string) Option {
-	return func(s *SofaClient) {
-		s.cacheDir = cacheDir
-	}
+// WithCacheDir is retained for compatibility with callers of the Go API.
+// Deprecated: SOFA no longer uses an on-disk cache directory.
+func WithCacheDir(_ string) Option {
+	return func(*SofaClient) {}
 }
 
-func WithURL(url string) Option {
+// WithURL selects a feed for Go callers. Pass only a trusted URL from deployment
+// configuration. A SQL constraint cannot select the endpoint.
+func WithURL(endpoint string) Option {
 	return func(s *SofaClient) {
-		s.endpoint = url
+		s.endpoint = endpoint
 	}
 }
 
@@ -88,22 +109,14 @@ func WithHTTPClient(client *http.Client) Option {
 	}
 }
 
-func WithFileSystem(fs utils.FileSystem) Option {
-	return func(s *SofaClient) {
-		s.fs = fs
-	}
+// WithFileSystem is retained for compatibility with callers of the Go API.
+// Deprecated: SOFA no longer uses the filesystem.
+func WithFileSystem(_ utils.FileSystem) Option {
+	return func(*SofaClient) {}
 }
 
 func NewSofaClient(opts ...Option) (*SofaClient, error) {
-
-	s := &SofaClient{
-		endpoint: SofaV1URL,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		cacheDir: "/private/tmp/sofa",
-	}
-
+	s := &SofaClient{}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -112,204 +125,151 @@ func NewSofaClient(opts ...Option) (*SofaClient, error) {
 		return nil, errors.New("user agent is required")
 	}
 
-	if s.fs == nil {
-		s.fs = utils.OSFileSystem{}
+	fromDeployment := s.endpoint == ""
+	if fromDeployment {
+		s.endpoint = strings.TrimSpace(os.Getenv(feedURLSetting))
+		if s.endpoint == "" {
+			s.endpoint = SofaV1URL
+		}
+	}
+	endpoint, err := url.Parse(s.endpoint)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != "" {
+		return nil, errors.New("invalid SOFA feed URL")
+	}
+	if endpoint.Scheme != "https" && (fromDeployment || endpoint.Scheme != "http") {
+		return nil, errors.New("SOFA feed URL must use HTTPS")
+	}
+	if fromDeployment && (endpoint.RawQuery != "" || endpoint.ForceQuery) {
+		return nil, errors.New("SOFA feed URL from deployment configuration must not contain a query string")
 	}
 
-	err := s.createCacheDir()
-	if err != nil {
-		return nil, err
+	s.cache = sharedFeedCache
+	if s.httpClient == nil {
+		s.httpClient = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		// A caller's custom transport may authenticate differently or return a
+		// different response for the same URL. Keep it out of the shared cache.
+		s.cache = newFeedCache()
 	}
-
-	s.setCachePaths()
 
 	return s, nil
 }
 
-func (s *SofaClient) setCachePaths() {
-	if s.etagFile == "" {
-		s.etagFile = s.etagPath("macos_data_feed.json.json")
+func (s *SofaClient) downloadSofaJSON(ctx context.Context) (Root, error) {
+	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
+	defer cancel()
+
+	cache := s.cache
+	select {
+	case cache.refresh <- struct{}{}:
+		defer func() { <-cache.refresh }()
+	case <-ctx.Done():
+		return Root{}, ctx.Err()
 	}
-
-	if s.cacheFile == "" {
-		s.cacheFile = s.cachePath("macos_data_feed_etag.txt")
-	}
-}
-
-func (s *SofaClient) cachePath(fileName string) string {
-	return path.Join(s.cacheDir, fileName)
-}
-
-func (s *SofaClient) etagPath(fileName string) string {
-	return path.Join(s.cacheDir, fileName)
-}
-
-func (s *SofaClient) createCacheDir() error {
-
-	err := os.MkdirAll(s.cacheDir, 0755)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (s *SofaClient) cacheValid() (bool, error) {
-	if !utils.FileExists(s.fs, s.cacheFile) {
-		return false, nil
-	}
-
-	remoteEtag, err := s.getEtag()
-	if err != nil {
-		return false, err
-	}
-
-	localEtag, err := s.loadCachedEtag()
-	if err != nil {
-		return false, err
-	}
-
-	s.localEtag = localEtag
-	s.remoteEtag = remoteEtag
-
-	err = s.saveEtag()
-	if err != nil {
-		return false, err
-	}
-
-	if s.localEtag == s.remoteEtag {
-		return true, nil
-	}
-
-	return false, nil
-}
-
-func (s *SofaClient) loadCachedData() (Root, error) {
-
-	jsonData, err := os.ReadFile(s.cacheFile)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return Root{}, err
 	}
 
-	var root Root
-	if err := json.Unmarshal(jsonData, &root); err != nil {
-		return Root{}, err
+	var etag string
+	if cache.endpoint == s.endpoint {
+		if time.Now().Before(cache.expires) {
+			return parseFeed(cache.data)
+		}
+		etag = cache.etag
 	}
 
+	data, responseETag, notModified, err := s.fetchFeed(ctx, etag)
+	if err != nil {
+		return Root{}, err
+	}
+	if notModified {
+		cache.expires = time.Now().Add(feedCacheTTL)
+		return parseFeed(cache.data)
+	}
+
+	root, err := parseFeed(data)
+	if err != nil {
+		return Root{}, err
+	}
+	cache.endpoint = s.endpoint
+	cache.etag = responseETag
+	cache.data = data
+	cache.expires = time.Now().Add(feedCacheTTL)
 	return root, nil
-
 }
 
-func (s *SofaClient) downloadData() error {
-	return s.downloadFile(s.endpoint, s.cacheFile)
-}
-
-func (s *SofaClient) loadCachedEtag() (string, error) {
-	if !utils.FileExists(s.fs, s.etagFile) {
-		return "", nil
-	}
-
-	etagData, err := os.ReadFile(s.etagFile)
+func (s *SofaClient) fetchFeed(ctx context.Context, etag string) (data []byte, responseETag string, notModified bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.endpoint, nil)
 	if err != nil {
-		return "", err
+		return nil, "", false, err
 	}
-
-	return string(etagData), nil
-}
-
-func (s *SofaClient) getEtag() (string, error) {
-	req, err := http.NewRequest("HEAD", s.endpoint, http.NoBody)
-	if err != nil {
-		return "", err
-	}
-
-	req.Header.Set("User-Agent", s.userAgent)
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close() // nolint: errcheck
-
-	etag := resp.Header.Get("ETag")
-	if etag == "" {
-		return "", errors.New("etag not found in response")
-	}
-
-	return etag, nil
-}
-
-func (s *SofaClient) saveEtag() error {
-	return os.WriteFile(s.etagFile, []byte(s.remoteEtag), 0644)
-}
-
-func (s *SofaClient) downloadFile(url, path string) error {
-	req, err := http.NewRequest("GET", url, http.NoBody)
-	if err != nil {
-		return err
-	}
-
 	req.Header.Set("User-Agent", s.userAgent)
 	req.Header.Set("Accept-Encoding", "gzip")
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
-	defer resp.Body.Close() // nolint: errcheck
+	defer resp.Body.Close() //nolint:errcheck
 
-	file, err := os.Create(path)
+	if resp.StatusCode == http.StatusNotModified && etag != "" {
+		return nil, "", true, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", false, fmt.Errorf("SOFA feed returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := readFeedBody(resp)
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
-
-	var reader io.ReadCloser
-	switch resp.Header.Get("Content-Encoding") {
-	case "gzip":
-		reader, err = gzip.NewReader(resp.Body)
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer func() {
-			if err := reader.Close(); err != nil {
-				log.Printf("close gzip reader: %v", err)
-			}
-		}()
-	default:
-		reader = resp.Body
-	}
-
-	defer file.Close() // nolint: errcheck
-	_, err = io.Copy(file, reader)
-	if err != nil {
-		return err
-	}
-
-	etag := resp.Header.Get("ETag")
-	if etag != "" {
-		s.remoteEtag = etag
-		err = s.saveEtag()
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return body, resp.Header.Get("ETag"), false, nil
 }
 
-func (s *SofaClient) downloadSofaJSON() (Root, error) {
-	valid, err := s.cacheValid()
+func readFeedBody(resp *http.Response) ([]byte, error) {
+	var reader io.Reader = resp.Body
+	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip":
+		gz, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("opening SOFA gzip response: %w", err)
+		}
+		defer func() {
+			if err := gz.Close(); err != nil {
+				log.Printf("close SOFA gzip reader: %v", err)
+			}
+		}()
+		reader = gz
+	default:
+		return nil, errors.New("unsupported SOFA response encoding")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(reader, maxFeedBytes+1))
 	if err != nil {
-		return Root{}, err
+		return nil, fmt.Errorf("reading SOFA feed: %w", err)
 	}
-
-	if valid {
-		return s.loadCachedData()
+	if len(data) > maxFeedBytes {
+		return nil, errors.New("SOFA feed exceeds the response size limit")
 	}
+	return data, nil
+}
 
-	err = s.downloadData()
-	if err != nil {
-		return Root{}, err
+func parseFeed(data []byte) (Root, error) {
+	var root Root
+	if err := json.Unmarshal(data, &root); err != nil {
+		return Root{}, fmt.Errorf("decoding SOFA feed: %w", err)
 	}
-
-	return s.loadCachedData()
+	if len(root.OSVersions) == 0 {
+		return Root{}, errors.New("SOFA feed has no OS versions")
+	}
+	return root, nil
 }
 
 func BuildUserAgent(version string) string {
