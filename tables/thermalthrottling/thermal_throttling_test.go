@@ -1,26 +1,12 @@
 package thermalthrottling
 
 import (
-	_ "embed"
 	"errors"
 	"testing"
 
-	"github.com/macadmins/osquery-extension/pkg/utils"
 	"github.com/osquery/osquery-go/plugin/table"
 	"github.com/stretchr/testify/assert"
 )
-
-//go:embed test_powermetrics_output.plist
-var testPlist string
-
-const throttlingPlist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>thermal_pressure</key>
-	<string>Heavy</string>
-</dict>
-</plist>`
 
 func TestThermalPressureColumns(t *testing.T) {
 	assert.Equal(t, []table.ColumnDefinition{
@@ -46,138 +32,70 @@ func TestParseInterval(t *testing.T) {
 	}}))
 }
 
-func TestRunPowermetrics(t *testing.T) {
-	tests := []struct {
-		name           string
-		mockCmd        utils.MockCmdRunner
-		fileExists     bool
-		interval       int
-		wantErr        bool
-		wantNil        bool
-		wantPressure   string
-		wantThrottling bool
-	}{
-		{
-			name:       "Binary not present",
-			fileExists: false,
-			interval:   1000,
-			wantNil:    true,
-		},
-		{
-			name: "Nominal - not throttling",
-			mockCmd: utils.MockCmdRunner{
-				Output: testPlist,
-			},
-			fileExists:     true,
-			interval:       1000,
-			wantPressure:   "Nominal",
-			wantThrottling: false,
-		},
-		{
-			name: "Heavy - throttling",
-			mockCmd: utils.MockCmdRunner{
-				Output: throttlingPlist,
-			},
-			fileExists:     true,
-			interval:       1000,
-			wantPressure:   "Heavy",
-			wantThrottling: true,
-		},
-		{
-			name: "Command execution error",
-			mockCmd: utils.MockCmdRunner{
-				Err: errors.New("command error"),
-			},
-			fileExists: true,
-			interval:   1000,
-			wantErr:    true,
-		},
-		{
-			name: "Invalid plist output",
-			mockCmd: utils.MockCmdRunner{
-				Output: "invalid plist data",
-			},
-			fileExists: true,
-			interval:   1000,
-			wantErr:    true,
-		},
-		{
-			name: "Custom interval",
-			mockCmd: utils.MockCmdRunner{
-				Output: testPlist,
-			},
-			fileExists:     true,
-			interval:       5000,
-			wantPressure:   "Nominal",
-			wantThrottling: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runner := utils.Runner{Runner: tt.mockCmd}
-			fs := utils.MockFileSystem{FileExists: tt.fileExists}
-
-			result, err := runPowermetrics(runner, fs, tt.interval)
-
-			if tt.wantErr {
-				assert.Error(t, err)
-				assert.Nil(t, result)
-				return
-			}
-
-			assert.NoError(t, err)
-
-			if tt.wantNil {
-				assert.Nil(t, result)
-				return
-			}
-
-			assert.Equal(t, tt.wantPressure, result.ThermalPressure)
-
-			isThrottling := result.ThermalPressure != "" && result.ThermalPressure != "Nominal"
-			assert.Equal(t, tt.wantThrottling, isThrottling)
-		})
-	}
-}
-
-func TestRunPowermetricsStatError(t *testing.T) {
-	runner := utils.Runner{Runner: utils.MockCmdRunner{}}
-	fs := utils.MockFileSystem{Err: errors.New("permission denied")}
-	result, err := runPowermetrics(runner, fs, 1000)
-	assert.Error(t, err)
-	assert.Nil(t, result)
-}
-
 func TestBuildOutput(t *testing.T) {
 	assert.Equal(t, []map[string]string{{
 		"thermal_pressure": "Nominal",
 		"is_throttling":    "0",
 		"interval":         "1000",
-	}}, buildOutput(&powermetricsOutput{ThermalPressure: "Nominal"}, 1000))
+	}}, buildOutput("Nominal", 1000))
 
 	assert.Equal(t, []map[string]string{{
 		"thermal_pressure": "Heavy",
 		"is_throttling":    "1",
 		"interval":         "5000",
-	}}, buildOutput(&powermetricsOutput{ThermalPressure: "Heavy"}, 5000))
+	}}, buildOutput("Heavy", 5000))
 }
 
-func TestGenerateWithRunner(t *testing.T) {
-	results, err := generateWithRunner(
-		table.QueryContext{Constraints: map[string]table.ConstraintList{
-			"interval": {Constraints: []table.Constraint{{
-				Operator:   table.OperatorEquals,
-				Expression: "5000",
-			}}},
-		}},
-		utils.Runner{Runner: utils.MockCmdRunner{Output: throttlingPlist}},
-		utils.MockFileSystem{FileExists: true},
-	)
+// The notify(3) levels map to the labels powermetrics' thermal sampler prints, including its "Undefined" for a level it does not know.
+func TestThermalPressureStringMapping(t *testing.T) {
+	for level, expected := range map[int]string{
+		-1: "Undefined",
+		0:  "Nominal",
+		1:  "Moderate",
+		2:  "Heavy",
+		3:  "Trapping",
+		4:  "Sleeping",
+		5:  "Undefined",
+	} {
+		assert.Equal(t, expected, pressureLevelName(level), "level %d", level)
+	}
+}
+
+func TestThermalPressureFromNotify(t *testing.T) {
+	results, err := generate(table.QueryContext{}, func() (int, error) { return 2, nil })
 	assert.NoError(t, err)
 	assert.Equal(t, []map[string]string{{
 		"thermal_pressure": "Heavy",
 		"is_throttling":    "1",
+		"interval":         "1000",
+	}}, results)
+
+	results, err = generate(table.QueryContext{}, func() (int, error) { return 0, nil })
+	assert.NoError(t, err)
+	assert.Equal(t, "Nominal", results[0]["thermal_pressure"])
+	assert.Equal(t, "0", results[0]["is_throttling"])
+}
+
+// The interval column reports the requested interval, so an existing query with an interval constraint still gets its row.
+func TestThermalPressureReportsInterval(t *testing.T) {
+	results, err := generate(table.QueryContext{Constraints: map[string]table.ConstraintList{
+		"interval": {Constraints: []table.Constraint{{
+			Operator:   table.OperatorEquals,
+			Expression: "5000",
+		}}},
+	}}, func() (int, error) { return 0, nil })
+	assert.NoError(t, err)
+	assert.Equal(t, []map[string]string{{
+		"thermal_pressure": "Nominal",
+		"is_throttling":    "0",
 		"interval":         "5000",
 	}}, results)
+}
+
+// When libnotify cannot be loaded or a symbol is missing, the query fails with that error and returns no rows.
+func TestThermalPressureErrorWhenNotifyUnavailable(t *testing.T) {
+	loadErr := errors.New("resolving notify_get_state: symbol not found")
+	results, err := generate(table.QueryContext{}, func() (int, error) { return 0, loadErr })
+	assert.ErrorIs(t, err, loadErr)
+	assert.Empty(t, results)
 }

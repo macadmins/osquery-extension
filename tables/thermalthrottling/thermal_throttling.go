@@ -3,20 +3,17 @@ package thermalthrottling
 import (
 	"context"
 	"fmt"
-	"os"
 	"strconv"
 
-	"github.com/macadmins/osquery-extension/pkg/utils"
-	"github.com/micromdm/plist"
+	"github.com/macadmins/osquery-extension/pkg/macos/notify"
 	"github.com/osquery/osquery-go/plugin/table"
 	"github.com/pkg/errors"
 )
 
 const defaultInterval = 1000
 
-type powermetricsOutput struct {
-	ThermalPressure string `plist:"thermal_pressure"`
-}
+// pressureLevelNames are the labels powermetrics prints for each OSThermalPressureLevel, in level order: nominal, moderate, heavy, trapping, sleeping.
+var pressureLevelNames = []string{"Nominal", "Moderate", "Heavy", "Trapping", "Sleeping"}
 
 func ThermalPressureColumns() []table.ColumnDefinition {
 	return []table.ColumnDefinition{
@@ -27,11 +24,29 @@ func ThermalPressureColumns() []table.ColumnDefinition {
 }
 
 func ThermalPressureGenerate(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
-	r := utils.NewRunner()
-	fs := utils.OSFileSystem{}
-	return generateWithRunner(queryContext, r, fs)
+	return generate(queryContext, notify.ThermalPressureLevel)
 }
 
+// generate reads the thermal pressure level macOS publishes through notify(3), which is the value powermetrics' thermal sampler prints. If the level cannot be read (libSystem or a symbol unavailable, or notify(3) returning an error), that is the query's error. The interval column reports the requested interval, which no longer affects the read.
+func generate(queryContext table.QueryContext, level func() (int, error)) ([]map[string]string, error) {
+	current, err := level()
+	if err != nil {
+		err = errors.Wrap(err, "reading thermal pressure level")
+		fmt.Println(err)
+		return nil, err
+	}
+	return buildOutput(pressureLevelName(current), parseInterval(queryContext)), nil
+}
+
+// pressureLevelName returns the label powermetrics prints for level, which is "Undefined" for a level it does not know.
+func pressureLevelName(level int) string {
+	if level < 0 || level >= len(pressureLevelNames) {
+		return "Undefined"
+	}
+	return pressureLevelNames[level]
+}
+
+// parseInterval returns the interval a query asks for, so that a query with an interval constraint still gets a row. The value is only reported.
 func parseInterval(queryContext table.QueryContext) int {
 	interval := defaultInterval
 	if constraintList, present := queryContext.Constraints["interval"]; present {
@@ -47,57 +62,15 @@ func parseInterval(queryContext table.QueryContext) int {
 	return interval
 }
 
-func generateWithRunner(queryContext table.QueryContext, r utils.Runner, fs utils.FileSystem) ([]map[string]string, error) {
-	interval := parseInterval(queryContext)
-	result, err := runPowermetrics(r, fs, interval)
-	if err != nil {
-		fmt.Println(err)
-		return nil, err
-	}
-	if result == nil {
-		return nil, nil
-	}
-
-	return buildOutput(result, interval), nil
-}
-
-func buildOutput(result *powermetricsOutput, interval int) []map[string]string {
+func buildOutput(thermalPressure string, interval int) []map[string]string {
 	isThrottling := 0
-	if result.ThermalPressure != "" && result.ThermalPressure != "Nominal" {
+	if thermalPressure != "" && thermalPressure != "Nominal" {
 		isThrottling = 1
 	}
 
 	return []map[string]string{{
-		"thermal_pressure": result.ThermalPressure,
+		"thermal_pressure": thermalPressure,
 		"is_throttling":    strconv.Itoa(isThrottling),
 		"interval":         strconv.Itoa(interval),
 	}}
-}
-
-func runPowermetrics(r utils.Runner, fs utils.FileSystem, interval int) (*powermetricsOutput, error) {
-	_, err := fs.Stat("/usr/bin/powermetrics")
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	out, err := r.Runner.RunCmd(
-		"/usr/bin/powermetrics",
-		"-f", "plist",
-		"-n", "1",
-		"-i", strconv.Itoa(interval),
-		"--samplers", "thermal",
-	)
-	if err != nil {
-		return nil, errors.Wrap(err, "running powermetrics")
-	}
-
-	var output powermetricsOutput
-	if err := plist.Unmarshal(out, &output); err != nil {
-		return nil, errors.Wrap(err, "unmarshalling powermetrics output")
-	}
-
-	return &output, nil
 }

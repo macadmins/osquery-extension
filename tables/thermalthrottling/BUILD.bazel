@@ -6,8 +6,7 @@ go_library(
     importpath = "github.com/macadmins/osquery-extension/tables/thermalthrottling",
     visibility = ["//visibility:public"],
     deps = [
-        "//pkg/utils",
-        "@com_github_micromdm_plist//:plist",
+        "//pkg/macos/notify",
         "@com_github_osquery_osquery_go//plugin/table",
         "@com_github_pkg_errors//:errors",
     ],
@@ -17,9 +16,7 @@ go_test(
     name = "thermalthrottling_test",
     srcs = ["thermal_throttling_test.go"],
     embed = [":thermalthrottling"],
-    embedsrcs = ["test_powermetrics_output.plist"],
     deps = [
-        "//pkg/utils",
         "@com_github_osquery_osquery_go//plugin/table",
         "@com_github_stretchr_testify//assert",
     ],
