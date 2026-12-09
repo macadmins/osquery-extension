@@ -440,7 +440,10 @@ func GetUserConfigs(
 // TouchIDUserConfigColumns is the schema for touchid_user_config.
 func TouchIDUserConfigColumns() []table.ColumnDefinition {
 	return []table.ColumnDefinition{
-		table.IntegerColumn("uid", table.IndexColumn(), table.OptimizedColumn()),
+		// Not OptimizedColumn: osquery before 5.24.1 (osquery#9230) drops an optimized IN list when
+		// it rescans the table, as a join does, and an unconstrained scan lists only human accounts,
+		// so a requested uid outside them would vanish from every scan after the first.
+		table.IntegerColumn("uid", table.IndexColumn()),
 		table.IntegerColumn("fingerprints_registered"),
 		table.IntegerColumn("touchid_unlock"),
 		table.IntegerColumn("touchid_applepay"),
