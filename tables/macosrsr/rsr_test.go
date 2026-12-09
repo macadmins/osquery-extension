@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"io/fs"
 	"testing"
 
 	"github.com/osquery/osquery-go/plugin/table"
@@ -14,6 +15,9 @@ import (
 //go:embed test_SystemVersion.plist
 var testSystemVersion []byte
 
+//go:embed test_SystemVersion_extra.plist
+var testSystemVersionExtra []byte
+
 func withReadSystemVersionPlistToBytes(t *testing.T, fn func() ([]byte, error)) {
 	t.Helper()
 	original := readSystemVersionPlistToBytes
@@ -23,13 +27,17 @@ func withReadSystemVersionPlistToBytes(t *testing.T, fn func() ([]byte, error)) 
 	})
 }
 
-func withRunSwVersCmd(t *testing.T, fn func() ([]byte, error)) {
+func withReadCryptexVersionPlistToBytes(t *testing.T, fn func() ([]byte, error)) {
 	t.Helper()
-	original := runSwVersCmd
-	runSwVersCmd = fn
+	original := readCryptexVersionPlistToBytes
+	readCryptexVersionPlistToBytes = fn
 	t.Cleanup(func() {
-		runSwVersCmd = original
+		readCryptexVersionPlistToBytes = original
 	})
+}
+
+func errNotExist() ([]byte, error) {
+	return nil, fs.ErrNotExist
 }
 
 func TestMacOSRsrColumns(t *testing.T) {
@@ -46,7 +54,7 @@ func TestMacOSRsrGenerate(t *testing.T) {
 	type testData struct {
 		expectedRows  []map[string]string
 		systemVersion SystemVersionPlist
-		bytes         []byte
+		extra         string
 	}
 
 	testCases := []testData{
@@ -55,7 +63,7 @@ func TestMacOSRsrGenerate(t *testing.T) {
 				ProductVersion:      "13.3.1",
 				ProductBuildVersion: "22E261",
 			},
-			bytes: []byte{40, 97, 41},
+			extra: "(a)",
 			expectedRows: []map[string]string{
 				{
 
@@ -72,7 +80,7 @@ func TestMacOSRsrGenerate(t *testing.T) {
 				ProductVersion:      "13.3.1",
 				ProductBuildVersion: "22E261",
 			},
-			bytes: []byte{},
+			extra: "",
 			expectedRows: []map[string]string{
 				{
 
@@ -88,7 +96,7 @@ func TestMacOSRsrGenerate(t *testing.T) {
 				ProductVersion:      "12.3.1",
 				ProductBuildVersion: "ABC123",
 			},
-			bytes: []byte{},
+			extra: "",
 			expectedRows: []map[string]string{
 				{
 
@@ -107,7 +115,7 @@ func TestMacOSRsrGenerate(t *testing.T) {
 			assert.Nil(t, err)
 		}
 
-		rsrOutput := buildOutput(test.bytes, test.systemVersion, isRsrCompatible)
+		rsrOutput := buildOutput(test.extra, test.systemVersion, isRsrCompatible)
 
 		rows := generateResults(rsrOutput)
 		assert.Equal(t, rows, test.expectedRows)
@@ -118,14 +126,14 @@ func TestMacOSRsrGenerate(t *testing.T) {
 func TestBuildOutput(t *testing.T) {
 	t.Parallel()
 	type buildOutputTest struct {
-		bytes          []byte
+		extra          string
 		systemVersion  SystemVersionPlist
 		expectedOutput RSROutput
 	}
 	testCases := []buildOutputTest{
 		// rsr installed
 		{
-			bytes: []byte{40, 97, 41},
+			extra: "(a)",
 			systemVersion: SystemVersionPlist{
 				ProductVersion:      "13.3.1",
 				ProductBuildVersion: "22E261",
@@ -139,7 +147,7 @@ func TestBuildOutput(t *testing.T) {
 		},
 		// rsr not installed
 		{
-			bytes: []byte{},
+			extra: "",
 			systemVersion: SystemVersionPlist{
 				ProductVersion:      "13.3.1",
 				ProductBuildVersion: "22E261",
@@ -158,7 +166,7 @@ func TestBuildOutput(t *testing.T) {
 		if err != nil {
 			assert.Nil(t, err)
 		}
-		rsrOutput := buildOutput(test.bytes, test.systemVersion, isRsrCompatible)
+		rsrOutput := buildOutput(test.extra, test.systemVersion, isRsrCompatible)
 		assert.Equal(t, test.expectedOutput, rsrOutput)
 	}
 
@@ -175,6 +183,17 @@ func TestUnmarshalSystemVersionBytesToStruct(t *testing.T) {
 	assert.Nil(t, err, "unmarshalSystemVersionBytesToStruct erorr not nil")
 
 	assert.Equal(t, expectedOutput, out, "output from unmarshalSystemVersionBytesToStruct does not match expected output")
+}
+
+func TestUnmarshalSystemVersionBytesToStructWithExtra(t *testing.T) {
+	t.Parallel()
+	out, err := unmarshalSystemVersionBytesToStruct(testSystemVersionExtra)
+	require.NoError(t, err)
+	assert.Equal(t, SystemVersionPlist{
+		ProductVersion:      "13.3.1",
+		ProductBuildVersion: "22E261",
+		ProductVersionExtra: "(a)",
+	}, out)
 }
 
 func TestUnmarshalSystemVersionBytesToStructInvalidPlist(t *testing.T) {
@@ -195,12 +214,12 @@ func TestGetSystemVersionReadError(t *testing.T) {
 	assert.ErrorContains(t, err, "readSystemVersionPlistToBytes")
 }
 
-func TestMacOSRsrGenerateSupportedWithRsr(t *testing.T) {
+func TestRSRFromCryptexPlist(t *testing.T) {
 	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
 		return testSystemVersion, nil
 	})
-	withRunSwVersCmd(t, func() ([]byte, error) {
-		return []byte("(a)\n"), nil
+	withReadCryptexVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersionExtra, nil
 	})
 
 	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
@@ -213,7 +232,101 @@ func TestMacOSRsrGenerateSupportedWithRsr(t *testing.T) {
 	}}, rows)
 }
 
-func TestMacOSRsrGenerateUnsupportedSkipsSwVers(t *testing.T) {
+func TestRSRCryptexPlistPreferredOverSystemPlist(t *testing.T) {
+	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
+		return []byte(`<plist version="1.0"><dict>
+<key>ProductVersion</key><string>13.3.1</string>
+<key>ProductVersionExtra</key><string>(stale)</string>
+</dict></plist>`), nil
+	})
+	withReadCryptexVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersionExtra, nil
+	})
+
+	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "(a)", rows[0]["rsr_version"])
+}
+
+func TestRSRFallbackToSystemPlist(t *testing.T) {
+	for name, cryptex := range map[string]func() ([]byte, error){
+		"cryptex plist missing":    errNotExist,
+		"cryptex plist unreadable": func() ([]byte, error) { return nil, errors.New("permission denied") },
+		"cryptex plist no extra":   func() ([]byte, error) { return testSystemVersion, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
+				return testSystemVersionExtra, nil
+			})
+			withReadCryptexVersionPlistToBytes(t, cryptex)
+
+			rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
+			require.NoError(t, err)
+			assert.Equal(t, []map[string]string{{
+				"full_macos_version": "13.3.1 (a)",
+				"macos_version":      "13.3.1",
+				"rsr_supported":      "true",
+				"rsr_version":        "(a)",
+			}}, rows)
+		})
+	}
+}
+
+func TestRSRNoExtraKey(t *testing.T) {
+	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersion, nil
+	})
+	withReadCryptexVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersion, nil
+	})
+
+	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]string{{
+		"full_macos_version": "13.3.1",
+		"macos_version":      "13.3.1",
+		"rsr_supported":      "true",
+		"rsr_version":        "",
+	}}, rows)
+}
+
+func TestRSRNoExtraKeyAnywhere(t *testing.T) {
+	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersion, nil
+	})
+	withReadCryptexVersionPlistToBytes(t, errNotExist)
+
+	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "", rows[0]["rsr_version"])
+	assert.Equal(t, "13.3.1", rows[0]["full_macos_version"])
+}
+
+func TestRSRInvalidCryptexPlistFallsBack(t *testing.T) {
+	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersionExtra, nil
+	})
+	withReadCryptexVersionPlistToBytes(t, func() ([]byte, error) {
+		return []byte("not plist"), nil
+	})
+
+	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "(a)", rows[0]["rsr_version"])
+
+	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
+		return testSystemVersion, nil
+	})
+	rows, err = MacOSRsrGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "", rows[0]["rsr_version"])
+}
+
+func TestMacOSRsrGenerateUnsupportedSkipsCryptexPlist(t *testing.T) {
 	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
 		return []byte(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -222,35 +335,21 @@ func TestMacOSRsrGenerateUnsupportedSkipsSwVers(t *testing.T) {
 <key>ProductBuildVersion</key><string>21G217</string>
 </dict></plist>`), nil
 	})
-	swVersCalled := false
-	withRunSwVersCmd(t, func() ([]byte, error) {
-		swVersCalled = true
-		return []byte("(a)\n"), nil
+	cryptexRead := false
+	withReadCryptexVersionPlistToBytes(t, func() ([]byte, error) {
+		cryptexRead = true
+		return testSystemVersionExtra, nil
 	})
 
 	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
 	require.NoError(t, err)
-	assert.False(t, swVersCalled)
+	assert.False(t, cryptexRead)
 	assert.Equal(t, []map[string]string{{
 		"full_macos_version": "12.6.1",
 		"macos_version":      "12.6.1",
 		"rsr_supported":      "false",
 		"rsr_version":        "",
 	}}, rows)
-}
-
-func TestMacOSRsrGenerateSwVersError(t *testing.T) {
-	withReadSystemVersionPlistToBytes(t, func() ([]byte, error) {
-		return testSystemVersion, nil
-	})
-	withRunSwVersCmd(t, func() ([]byte, error) {
-		return nil, errors.New("sw_vers failed")
-	})
-
-	rows, err := MacOSRsrGenerate(context.Background(), table.QueryContext{})
-	assert.Error(t, err)
-	assert.Nil(t, rows)
-	assert.ErrorContains(t, err, "run sw_vers command")
 }
 
 func TestMacOSRsrGenerateCompatibilityError(t *testing.T) {

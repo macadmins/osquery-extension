@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 
@@ -23,9 +22,14 @@ type RSROutput struct {
 type SystemVersionPlist struct {
 	ProductBuildVersion string `plist:"ProductBuildVersion"`
 	ProductVersion      string `plist:"ProductVersion"`
+	// ProductVersionExtra is the Rapid Security Response (or Background Security Improvement) suffix, for example "(a)". It is absent when none is applied.
+	ProductVersionExtra string `plist:"ProductVersionExtra"`
 }
 
 const systemVersionPath = "/System/Library/CoreServices/SystemVersion.plist"
+
+// cryptexVersionPath is the cryptex copy of SystemVersion.plist. Tracing /usr/bin/sw_vers --ProductVersionExtra with fs_usage on macOS 27.2.1 shows it opening this file (through its /System/Volumes/Preboot/Cryptexes/OS target) and not the standard plist.
+const cryptexVersionPath = "/System/Cryptexes/OS/System/Library/CoreServices/SystemVersion.plist"
 
 func MacOSRsrColumns() []table.ColumnDefinition {
 	return []table.ColumnDefinition{
@@ -37,7 +41,6 @@ func MacOSRsrColumns() []table.ColumnDefinition {
 }
 
 func MacOSRsrGenerate(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
-	theBytes := []byte{}
 	systemVersion, err := getSystemVersion()
 	if err != nil {
 		return nil, errors.Wrap(err, "getSystemVersion")
@@ -48,17 +51,12 @@ func MacOSRsrGenerate(ctx context.Context, queryContext table.QueryContext) ([]m
 		return nil, errors.Wrap(err, "rsrCompatible")
 	}
 
+	versionExtra := ""
 	if isRsrCompatible {
-		theBytes, err = runSwVersCmd()
-		if err != nil {
-			return nil, errors.Wrap(err, "run sw_vers command")
-		}
+		versionExtra = getVersionExtra(systemVersion)
 	}
 
-	rsrOutput := buildOutput(theBytes, systemVersion, isRsrCompatible)
-	if err != nil {
-		return nil, errors.Wrap(err, "buildOutput")
-	}
+	rsrOutput := buildOutput(versionExtra, systemVersion, isRsrCompatible)
 
 	return generateResults(rsrOutput), nil
 }
@@ -75,23 +73,28 @@ func generateResults(rsrOutput RSROutput) []map[string]string {
 	return results
 }
 
-var runSwVersCmd = runSwVersCmdCommand
+var readCryptexVersionPlistToBytes = readCryptexVersionPlistToBytesFile
 
-func runSwVersCmdCommand() ([]byte, error) {
-	cmd := exec.Command("/usr/bin/sw_vers", "--ProductVersionExtra")
-	out, err := cmd.Output()
-	if err != nil {
-		return out, errors.Wrap(err, "calling /usr/bin/sw_vers")
-	}
-
-	return out, nil
+func readCryptexVersionPlistToBytesFile() ([]byte, error) {
+	return os.ReadFile(cryptexVersionPath)
 }
 
-func buildOutput(input []byte, systemVersion SystemVersionPlist, rsrSupported bool) RSROutput {
-	var out RSROutput
-	if input != nil {
-		out.RSRVersion = strings.TrimSpace(string(input))
+// getVersionExtra returns the RSR suffix. The cryptex plist is preferred, and the standard plist (already read by the caller) is the fallback when the cryptex plist is missing, unreadable, does not parse or has no extra.
+func getVersionExtra(systemVersion SystemVersionPlist) string {
+	if cryptexBytes, err := readCryptexVersionPlistToBytes(); err == nil {
+		if cryptexVersion, err := unmarshalSystemVersionBytesToStruct(cryptexBytes); err == nil {
+			if extra := strings.TrimSpace(cryptexVersion.ProductVersionExtra); extra != "" {
+				return extra
+			}
+		}
 	}
+
+	return strings.TrimSpace(systemVersion.ProductVersionExtra)
+}
+
+func buildOutput(versionExtra string, systemVersion SystemVersionPlist, rsrSupported bool) RSROutput {
+	var out RSROutput
+	out.RSRVersion = versionExtra
 
 	if out.RSRVersion != "" {
 		out.FullVersion = systemVersion.ProductVersion + " " + out.RSRVersion

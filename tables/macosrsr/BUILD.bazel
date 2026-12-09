@@ -16,8 +16,12 @@ go_test(
     name = "macosrsr_test",
     srcs = ["rsr_test.go"],
     embed = [":macosrsr"],
-    embedsrcs = ["test_SystemVersion.plist"],
+    embedsrcs = [
+        "test_SystemVersion.plist",
+        "test_SystemVersion_extra.plist",
+    ],
     deps = [
+        "@com_github_osquery_osquery_go//plugin/table",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
     ],
