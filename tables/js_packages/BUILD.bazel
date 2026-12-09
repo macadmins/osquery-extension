@@ -7,6 +7,7 @@ go_library(
         "js_packages.go",
         "parse.go",
         "parse_bun.go",
+        "parse_installed.go",
         "parse_npm.go",
         "parse_pnpm.go",
         "parse_yarn.go",
@@ -27,12 +28,15 @@ go_library(
 go_test(
     name = "js_packages_test",
     srcs = [
+        "installed_table_test.go",
+        "installed_test.go",
         "js_packages_test.go",
         "norace_test.go",
         "owner_test.go",
         "parse_test.go",
         "race_test.go",
         "real_fixtures_test.go",
+        "real_installed_fixtures_test.go",
         "refusal_unix_test.go",
         "refusal_windows_test.go",
     ],

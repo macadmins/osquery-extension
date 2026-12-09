@@ -156,10 +156,16 @@ func parsePnpm(data []byte) parseResult {
 		// In the document before the lockfile, setupRoots are the packages its importer declares,
 		// each with its dependency type, and setupEdges the dependencies its `snapshots:` record
 		// for each package, by `name@version`, each counted as a declared name.
-		setupRoots     []pnpmSetupRoot
-		setupEdges     = make(map[string][]string)
-		snapshot       string
-		inSnapshotDeps bool
+		setupRoots []pnpmSetupRoot
+		setupEdges = make(map[string][]string)
+		snapshot   string
+		// snapshotKeys are the lockfile document's snapshot keys, without a leading `/`, by the
+		// `packages:` key they belong to, which pnpmSkipKey writes, snapshotCount counts them, and
+		// snapshotsPartial is set when one past the cap is not kept.
+		snapshotKeys     = make(map[string][]string)
+		snapshotCount    int
+		snapshotsPartial bool
+		inSnapshotDeps   bool
 	)
 	// explicitLine is the line of a `? key` in `packages:` or `snapshots:` until the `:` line after
 	// it is read.
@@ -419,8 +425,17 @@ func parsePnpm(data []byte) parseResult {
 				malformedLine = number
 				return false
 			}
-			// The lockfile document's snapshots are read only for their keys.
+			// The lockfile document's snapshot keys are kept for the skipped-package filter of
+			// node_modules/.pnpm/lock.yaml, each a dependency path .modules.yaml can name, at most
+			// maxRecordsPerFile of them, past which the file is truncated.
 			if !inSetup {
+				if indent == 2 && snapshotCount >= maxRecordsPerFile {
+					budget.namesSpent, snapshotsPartial = true, true
+				} else if indent == 2 {
+					snapshotCount++
+					full := strings.Clone(strings.TrimPrefix(name, "/"))
+					snapshotKeys[pnpmSkipKey(full)] = append(snapshotKeys[pnpmSkipKey(full)], full)
+				}
 				return true
 			}
 			switch {
@@ -482,7 +497,8 @@ func parsePnpm(data []byte) parseResult {
 	setupMajor, _ := strconv.Atoi(strings.SplitN(setupDeclared, ".", 2)[0])
 	result := pnpmResult(declared, major, entries, pnpmDeclarations{directs: directs, byKey: byKey},
 		pnpmDeclarations{directs: setupDirects, byKey: setupByKey, declared: setupDeclared,
-			major: setupMajor})
+			major: setupMajor}, snapshotKeys)
+	result.PnpmSnapshotsPartial = snapshotsPartial
 	budget.mark(&result)
 	return result
 }
@@ -646,7 +662,7 @@ func pnpmPackageLine(current **pnpmEntry, inResolution *bool, explicitLine *int,
 // other entry only the lockfile's, project, and the collector then merges an artifact both
 // documents list, which reports the lockfile document's lockfileVersion.
 func pnpmResult(declared string, major int, entries []*pnpmEntry,
-	project, setup pnpmDeclarations) parseResult {
+	project, setup pnpmDeclarations, snapshotKeys map[string][]string) parseResult {
 	gathered := newCollector(declared)
 	for _, entry := range entries {
 		directs, byKey := project.directs, project.byKey
@@ -687,6 +703,20 @@ func pnpmResult(declared string, major int, entries []*pnpmEntry,
 		}
 		found := candidate{name: name, version: version, kind: kindRemote,
 			identity: entry.resolution["commit"], lockfileVersion: documentVersion}
+		// Before version 9 a `packages:` key is a snapshot's dependency path, peer suffix included,
+		// and from version 9 an entry's snapshots are those whose key without its suffix is the
+		// entry's, which the result lists once by that key, so entries that share it do not each
+		// copy the list. An entry whose snapshots the file does not list is compared by its key as
+		// the file writes it.
+		key := strings.TrimPrefix(entry.key, "/")
+		switch snapshots := snapshotKeys[pnpmSkipKey(key)]; {
+		case major < 9:
+			found.pnpmKeys = []string{strings.Clone(key)}
+		case len(snapshots) > 0:
+			found.pnpmSnapshotBases = []string{strings.Clone(pnpmSkipKey(key))}
+		default:
+			found.pnpmBases = []string{strings.Clone(key)}
+		}
 		if qualified && !local {
 			found.identity = "registry:" + registryName
 		}
@@ -753,7 +783,11 @@ func pnpmResult(declared string, major int, entries []*pnpmEntry,
 		}
 		gathered.add(found)
 	}
-	return gathered.finish()
+	result := gathered.finish()
+	if major >= 9 {
+		result.PnpmSnapshots = snapshotKeys
+	}
+	return result
 }
 
 // pnpmRegistryQualified reports whether a version from a `packages:` key is registry-qualified,
@@ -791,6 +825,12 @@ func pnpmWithoutSuffix(value string) string {
 		}
 	}
 	return value
+}
+
+// pnpmSkipKey is a dependency path as .modules.yaml's skipped list and a `packages:` key are both
+// compared: without a leading `/` and without its suffix.
+func pnpmSkipKey(depPath string) string {
+	return pnpmWithoutSuffix(strings.TrimPrefix(depPath, "/"))
 }
 
 // pnpmVersionValue reports whether an importer's value is a version, with or without a peer suffix,

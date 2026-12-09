@@ -38,7 +38,11 @@ type Row[E Entry, P any] struct {
 	Project      P
 	Entry        E
 	ScanComplete bool
-	Warning      Warning
+	// Incomplete is set by Build on a row it knows is short whatever its own file's findings say,
+	// such as a row whose listing depends on another file that could not be used. The scan then
+	// reports the row incomplete.
+	Incomplete bool
+	Warning    Warning
 }
 
 // Filters returns the sets of names a query's `user =` and `project_path =` constraints name,

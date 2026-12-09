@@ -1,17 +1,20 @@
 // Package js_packages implements the js_packages table: one row per artifact a
-// project on this host pins in an npm, pnpm, Yarn or Bun lockfile at its root.
+// project on this host pins in an npm, pnpm, Yarn or Bun lockfile at its root, and one per
+// package the install record of npm, pnpm or Yarn Berry in the project lists.
 //
-// It is an inventory of the dependency lockfiles the JavaScript package managers write. It does
-// not resolve packages or contact a registry, and its integrity records are what the lockfile
-// states, not a verification of any installed content. Core osquery's npm_packages table reads
-// the package.json of what is installed under a node_modules directory, while this table reads
-// what a project's lockfile pins, which exists before an install and after the node_modules
-// directory is gone.
+// It is an inventory of the dependency lockfiles and install records the JavaScript package
+// managers write. It does not resolve packages or contact a registry, and its integrity records
+// are what the file states, not a verification of any installed content. Core osquery's
+// npm_packages table reads the package.json of what is installed under a node_modules directory,
+// while this table reads what a project's lockfile pins, which exists before an install and after
+// the node_modules directory is gone, and what the package manager recorded at its last install.
 //
-// A row establishes what a lockfile states, not what is installed: a lockfile can lag
+// A lockfile row establishes what a lockfile states, not what is installed: a lockfile can lag
 // package.json, a project can be installed from another lockfile, and a package can be pinned and
-// not present. A row is therefore a candidate for a package advisory, to confirm with the package
-// manager in that project, rather than proof that the version is in use.
+// not present. An installed row establishes what the last install by that package manager
+// recorded, which another tool changing node_modules afterwards can leave stale. A row is
+// therefore a candidate for a package advisory, to confirm with the package manager in that
+// project, rather than proof that the version is in use.
 //
 // Credential handling. Every column has a value from a closed set, an integer, a value checked
 // against the npm package name, version, host or integrity grammar, the account's name and
@@ -48,33 +51,33 @@ func JSPackagesColumns() []table.ColumnDefinition {
 		table.TextColumn("version"),
 		// direct_root when the project root's manifest declares the package, direct_workspace
 		// when only a workspace member does, indirect when the lockfile records the
-		// declarations and it is neither, and empty when the lockfile cannot say (npm version
-		// 1, Yarn Classic).
+		// declarations and it is neither, and empty when the file cannot say (npm version 1, Yarn
+		// Classic, npm's hidden lockfile, .yarn-state.yml).
 		table.TextColumn("relationship"),
-		// prod, dev, optional or peer where the lockfile records it, config for a pnpm
+		// prod, dev, optional or peer where the file records it, config for a pnpm
 		// configDependencies package and package_manager for the pnpm version a project pins and
 		// its dependencies, both from the document pnpm 11 writes before the lockfile, otherwise
 		// empty.
 		table.TextColumn("dependency_type"),
-		// What the row's package record comes from: lockfile, for a package a lockfile pins. Every
-		// package row has it and every diagnostic row is empty. The column separates kinds of
-		// record so another can be added without changing what existing rows mean.
+		// What the row's package record comes from: lockfile, for a package a lockfile pins, or
+		// installed, for a package an install record lists as installed by the last install of
+		// its package manager. Every package row has one and every diagnostic row is empty.
 		table.TextColumn("source"),
-		// The lockfile the row came from, and the format version it declares.
+		// The lockfile or install record the row came from, and the format version it declares.
 		table.TextColumn("source_file"),
 		table.TextColumn("lockfile_version"),
-		// remote (http or https), git or local, and the host the lockfile fetches the package
+		// remote (http or https), git or local, and the host the file fetches the package
 		// from when it records one.
 		table.TextColumn("resolved_kind"),
 		table.TextColumn("resolved_host"),
-		// 1 when the lockfile marks the package as running an install script (npm version 2 and 3
+		// 1 when the file marks the package as running an install script (npm version 2 and 3
 		// and Bun's hasInstallScript, pnpm's requiresBuild before lockfile version 9.0), 0 when the
 		// format records that mark and the package lacks it, and NULL when the format does not
-		// record it (npm version 1, pnpm 9.0, Yarn): an INTEGER column osquery has no value for is
-		// NULL, never an empty string. A Bun package is 1 or NULL, because Bun 1.1.39 through
-		// 1.4.3 never write hasInstallScript.
+		// record it (npm version 1, pnpm 9.0, Yarn, Plug'n'Play): an INTEGER column osquery has no
+		// value for is NULL, never an empty string. A Bun package is 1 or NULL, because Bun 1.1.39
+		// through 1.4.3 never write hasInstallScript.
 		table.IntegerColumn("has_install_script"),
-		// 1 when the lockfile has an integrity record for the package, and the record, as
+		// 1 when the file has an integrity record for the package, and the record, as
 		// `<algorithm>-<base64 digest>`. recorded = 1 with an empty integrity is a record this
 		// table does not report, such as Yarn Berry's cache checksum.
 		table.IntegerColumn("integrity_recorded"),
@@ -90,9 +93,12 @@ func JSPackagesColumns() []table.ColumnDefinition {
 		table.BigIntColumn("uid", table.OptimizedColumn()),
 		// The whole SID on Windows, where uid is only its last part, and the uid on macOS and Linux.
 		table.TextColumn("user_id"),
-		// 1 when the lockfile the row comes from was read in full with nothing left out, such as an
-		// entry dropped or a value not reported, and the scan of its project was not stopped
-		// partway. The project's other lockfiles do not affect it. 0 on every diagnostic row.
+		// 1 when the lockfile or install record the row comes from was read in full with nothing
+		// left out, such as an entry dropped or a value not reported, and the scan of its project
+		// was not stopped partway. The project's other files do not affect it, apart
+		// from two: pnpm's lock.yaml rows read 0 when node_modules/.modules.yaml is missing or not
+		// read in full, and .pnp.data.json rows read 0 when a .pnp.cjs beside it was not read or
+		// does not parse. 0 on every diagnostic row.
 		table.IntegerColumn("scan_complete"),
 		table.TextColumn("warning"),
 	}
@@ -123,8 +129,13 @@ func generate(ctx context.Context, queryContext table.QueryContext,
 // relationship, dependency_type, resolved_kind and has_install_script columns. Every value comes
 // from a constant in this package, and the check makes that a fact rather than a claim.
 var (
-	allowedSourceFiles = map[string]struct{}{packageLockFile: {}, shrinkwrapFile: {},
+	allowedLockfiles = map[string]struct{}{packageLockFile: {}, shrinkwrapFile: {},
 		pnpmLockFile: {}, yarnLockFile: {}, bunLockFile: {}}
+	allowedInstallRecords = map[string]struct{}{npmHiddenLockFile: {}, pnpmInstalledLockFile: {},
+		yarnStateFile: {}, pnpDataFile: {}, pnpScriptFile: {}}
+	// pnpm's .modules.yaml lists no packages, and a finding about it names it.
+	allowedSourceFiles = unionOf(allowedLockfiles, allowedInstallRecords,
+		map[string]struct{}{pnpmModulesFile: {}})
 	allowedRelationships = map[string]struct{}{relationshipDirectRoot: {},
 		relationshipDirectWorkspace: {}, relationshipIndirect: {}}
 	allowedDependencyTypes = map[string]struct{}{dependencyTypeProd: {}, dependencyTypeDev: {},
@@ -134,8 +145,22 @@ var (
 	allowedInstallScripts = map[string]struct{}{installScriptYes: {}, installScriptNo: {}}
 )
 
-// sourceLockfile is the source column's value for a package a lockfile pins.
-const sourceLockfile = "lockfile"
+// The source column's values: a package a lockfile pins, and one an install record lists.
+const (
+	sourceLockfile  = "lockfile"
+	sourceInstalled = "installed"
+)
+
+// unionOf returns a set with the members of each of sets.
+func unionOf(sets ...map[string]struct{}) map[string]struct{} {
+	union := make(map[string]struct{})
+	for _, set := range sets {
+		for member := range set {
+			union[member] = struct{}{}
+		}
+	}
+	return union
+}
 
 // publish converts a row to the strings osquery receives, applying each column's rule.
 func publish(r row) map[string]string {
@@ -153,8 +178,11 @@ func publish(r row) map[string]string {
 		allowedDependencyTypes)
 	published["source_file"] = projectscan.ClosedValue(entry.SourceFile, allowedSourceFiles)
 	published["source"] = ""
-	if published["source_file"] != "" {
+	if _, lockfile := allowedLockfiles[published["source_file"]]; lockfile {
 		published["source"] = sourceLockfile
+	}
+	if _, installed := allowedInstallRecords[published["source_file"]]; installed {
+		published["source"] = sourceInstalled
 	}
 	published["lockfile_version"] = ""
 	if validLockfileVersion(entry.LockfileVersion) {

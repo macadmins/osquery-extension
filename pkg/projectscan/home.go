@@ -250,7 +250,8 @@ func (scan Scanner[E, P, F]) DiscoverHome(ctx context.Context, account fsscan.Us
 // files. With CompletePerSource, a finding marks only the listed rows whose SourceFile is that
 // file, and a listed row with no SourceFile Files names takes the project's completeness. A file
 // that is absent is not a finding: a project with no go.sum has rows with empty go.sum columns,
-// and they are complete.
+// and they are complete. A row Build marks Incomplete, and a diagnostic row Build returns, is
+// incomplete whatever the findings.
 func (scan Scanner[E, P, F]) projectRows(home string, project devclients.Project,
 	files []sourceFile[F]) []Row[E, P] {
 	values := make([]F, len(files))
@@ -259,6 +260,9 @@ func (scan Scanner[E, P, F]) projectRows(home string, project devclients.Project
 	sourceComplete := make(map[string]bool, len(files))
 	for index, file := range files {
 		values[index] = file.value
+		if scan.Noted != nil && len(file.findings) > 0 {
+			values[index] = scan.Noted(file.value)
+		}
 		sourceComplete[scan.Files[index]] = len(file.findings) == 0
 		if len(file.findings) > 0 {
 			complete = false
@@ -272,6 +276,7 @@ func (scan Scanner[E, P, F]) projectRows(home string, project devclients.Project
 		if ownComplete, named := sourceComplete[r.SourceFile]; scan.CompletePerSource && named {
 			r.ScanComplete = ownComplete
 		}
+		r.ScanComplete = r.ScanComplete && !r.Incomplete && r.Entry.Listed()
 		rows = append(rows, r)
 	}
 	for index, file := range files {

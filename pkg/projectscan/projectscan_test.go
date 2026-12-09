@@ -3,7 +3,9 @@ package projectscan
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -278,5 +280,44 @@ func TestCatalogueUsesTheTablesVocabulary(t *testing.T) {
 		!strings.Contains(sentences[WarnRowLimitInHome], "provider rows") ||
 		!strings.Contains(sentences[WarnNamedPathNoRows], ".terraform.lock.hcl") {
 		t.Errorf("vocabulary or override not applied: %q", sentences)
+	}
+}
+
+// TestADiagnosticRowFromBuildIsIncomplete: a diagnostic row Build returns, with no Incomplete mark
+// and no finding about its file, is reported incomplete, as every diagnostic row is.
+func TestADiagnosticRowFromBuildIsIncomplete(t *testing.T) {
+	home, _ := fixtureHome(t, "one")
+	scan := fixtureScanner()
+	build := scan.Build
+	scan.Build = func(project devclients.Project, values [][]string) []Row[testEntry, struct{}] {
+		return append(build(project, values), Row[testEntry, struct{}]{SourceFile: fixtureFile,
+			Warning: Warning{Code: "fixture_note"}})
+	}
+	found := scan.DiscoverAll(context.Background(), fixtureRoster(map[string]string{"alice": home}), nil, nil)
+	if len(found) != 2 || !found[0].ScanComplete || found[1].Warning.Code != "fixture_note" ||
+		found[1].ScanComplete {
+		t.Errorf("rows = %+v, want a complete row for one and an incomplete diagnostic row", found)
+	}
+}
+
+// TestNotedMarksAFileWithAFinding: Build sees a file the scan has a finding about, here one over
+// MaxFileSize, through Noted, and an absent file stays the zero value.
+func TestNotedMarksAFileWithAFinding(t *testing.T) {
+	scan := fixtureScanner()
+	scan.Noted = func(value []string) []string { return append(value, "noted") }
+	var seen [][]string
+	build := scan.Build
+	scan.Build = func(project devclients.Project, values [][]string) []Row[testEntry, struct{}] {
+		seen = append(seen, values[0])
+		return build(project, values)
+	}
+	home, project := fixtureHome(t, strings.Repeat("x", 2<<10))
+	scan.DiscoverAll(context.Background(), fixtureRoster(map[string]string{"alice": home}), nil, nil)
+	if err := os.Remove(filepath.Join(project, fixtureFile)); err != nil {
+		t.Fatal(err)
+	}
+	scan.DiscoverAll(context.Background(), fixtureRoster(map[string]string{"alice": home}), nil, nil)
+	if len(seen) != 2 || !reflect.DeepEqual(seen[0], []string{"noted"}) || seen[1] != nil {
+		t.Errorf("Build saw %q, want the oversized file noted and the absent one empty", seen)
 	}
 }

@@ -188,3 +188,75 @@ func TestAnUnreadableHomeIsOneRow(t *testing.T) {
 		t.Errorf("rows = %v, want one home_unreadable row", rows)
 	}
 }
+
+// TestASymlinkedDirectoryAboveAnInstallRecordIsRefused: an install record is read one component
+// at a time with symbolic links refused, so a node_modules, or a .pnpm, that is a link is not
+// entered, even to a directory inside the home. Each record below it, and pnpm's .modules.yaml,
+// is a source_link_refused row, and the lockfile's rows stay complete.
+func TestASymlinkedDirectoryAboveAnInstallRecordIsRefused(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "alice")
+	project := filepath.Join(home, "web")
+	claudeList(t, home, project)
+	testutil.WriteFile(t, filepath.Join(project, packageLockFile), minimalLock("a", "1.0.0"))
+	elsewhere := filepath.Join(home, "elsewhere")
+	testutil.WriteFile(t, filepath.Join(elsewhere, ".package-lock.json"), minimalLockHidden("a", "1.0.0"))
+	testutil.WriteFile(t, filepath.Join(elsewhere, ".pnpm", "lock.yaml"), "lockfileVersion: '9.0'\n")
+	if err := os.Symlink(elsewhere, filepath.Join(project, "node_modules")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	rows := run(t, roster(map[string]string{"alice": home}), table.QueryContext{})
+	want := []string{npmHiddenLockFile, pnpmInstalledLockFile, yarnStateFile, pnpmModulesFile}
+	got := warnings(rows)
+	if len(got) != len(want) {
+		t.Fatalf("warnings = %v, want a source_link_refused for each of %v", got, want)
+	}
+	for index, file := range want {
+		if !strings.HasPrefix(got[index], file+": "+warnSentences[projectscan.WarnSourceLinkRefused]) {
+			t.Errorf("warning %q, want source_link_refused about %s", got[index], file)
+		}
+	}
+	if listed := packages(rows); len(listed) != 1 || listed[0] != "a@1.0.0 "+packageLockFile {
+		t.Errorf("packages = %v, want only the lockfile's", listed)
+	}
+	for _, r := range rows {
+		if r["package_name"] != "" && r["scan_complete"] != "1" {
+			t.Errorf("a lockfile row is incomplete: %v", r)
+		}
+	}
+
+	if err := os.Remove(filepath.Join(project, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(elsewhere, ".pnpm"), filepath.Join(project, "node_modules", ".pnpm")); err != nil {
+		t.Fatal(err)
+	}
+	rows = run(t, roster(map[string]string{"alice": home}), table.QueryContext{})
+	if got := warnings(rows); len(got) != 1 ||
+		!strings.HasPrefix(got[0], pnpmInstalledLockFile+": "+warnSentences[projectscan.WarnSourceLinkRefused]) {
+		t.Errorf("warnings = %v, want one source_link_refused about %s", got, pnpmInstalledLockFile)
+	}
+}
+
+// TestAnInstallRecordThatIsALinkIsFollowedOneHop: a record whose last component is a link inside
+// the home is read, as a lockfile is, and the link is read in the directory that contains it.
+func TestAnInstallRecordThatIsALinkIsFollowedOneHop(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "alice")
+	project := filepath.Join(home, "web")
+	claudeList(t, home, project)
+	testutil.WriteFile(t, filepath.Join(home, "shared", "hidden.json"), minimalLockHidden("a", "1.0.0"))
+	if err := os.MkdirAll(filepath.Join(project, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "shared", "hidden.json"),
+		filepath.Join(project, "node_modules", ".package-lock.json")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	rows := run(t, roster(map[string]string{"alice": home}), table.QueryContext{})
+	if got := packages(rows); len(got) != 1 || got[0] != "a@1.0.0 "+npmHiddenLockFile || len(warnings(rows)) != 0 ||
+		rows[0]["source"] != sourceInstalled {
+		t.Errorf("rows = %v, want the linked record's package", rows)
+	}
+}

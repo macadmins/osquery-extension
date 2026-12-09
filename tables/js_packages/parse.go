@@ -18,15 +18,16 @@ import (
 	"github.com/macadmins/osquery-extension/pkg/redact"
 )
 
-// lockEntry is one package a lockfile pins: the name and version the lockfile records, where it
-// is fetched from, its integrity record, and what the lockfile says about how the project
-// depends on it. A row establishes what the lockfile states, not what is installed in
-// node_modules.
+// lockEntry is one package a lockfile pins or an install record lists: the name and version the
+// file records, where it is fetched from, its integrity record, and what the file says about how
+// the project depends on it. A row from a lockfile establishes what the lockfile states, not what
+// is installed in node_modules, and a row from an install record what the last install by that
+// package manager recorded.
 type lockEntry struct {
 	Name    string
 	Version string
-	// SourceFile is the lockfile the entry came from, and LockfileVersion the format version it
-	// declares, such as "3" for npm, "9.0" for pnpm or "8" for Yarn Berry.
+	// SourceFile is the lockfile or install record the entry came from, and LockfileVersion the
+	// format version it declares, such as "3" for npm, "9.0" for pnpm or "8" for Yarn Berry.
 	SourceFile      string
 	LockfileVersion string
 	// Relationship is direct_root when the project root's own manifest, as the lockfile records
@@ -51,12 +52,19 @@ type lockEntry struct {
 	// script, installScriptNo when the format records that mark and the package lacks it, and empty
 	// when the format does not record it, which the INTEGER column reports as NULL.
 	InstallScript string
+	// pnpmKeys are the dependency paths of a pnpm entry's snapshots, without a leading `/`, which
+	// node_modules/.modules.yaml's skipped list can name, and pnpmBases the `packages:` keys, without
+	// a leading `/`, of an entry whose snapshots the file does not list. A version 9
+	// entry's snapshots are not copied into it: pnpmSnapshotBases has its `packages:` key, as
+	// pnpmSkipKey writes it, whose snapshots the result's PnpmSnapshots lists once for every entry
+	// of that key. A merged entry has those of every entry merged into it.
+	pnpmKeys, pnpmBases, pnpmSnapshotBases []string
 }
 
 // Listed reports whether the entry names a package, which a diagnostic row's does not.
 func (entry lockEntry) Listed() bool { return entry.Name != "" }
 
-// parseResult is what one lockfile yielded.
+// parseResult is what one lockfile or install record yielded.
 type parseResult struct {
 	Entries []lockEntry
 
@@ -90,6 +98,23 @@ type parseResult struct {
 	// parser does not read, and nothing is listed from it either.
 	Malformed   bool
 	Unsupported bool
+	// Present is true for a file that was read and parsed, whether or not it listed an entry.
+	// PnpSplitLoader is true for a .pnp.cjs that embeds no state and loads .pnp.data.json.
+	Present        bool
+	PnpSplitLoader bool
+	// Noted is set by the scan for a file it has a finding about, so a file with Noted and not
+	// Present is there but was not read or not usable, and an absent file has neither.
+	Noted bool
+	// Skipped is, for node_modules/.modules.yaml, the name and version of each package pnpm
+	// skipped, keyed as name + "\x00" + version, SkippedKeys maps its dependency path without a
+	// leading `/` to that name and version, or to "" for a path with no version.
+	Skipped     map[string]bool
+	SkippedKeys map[string]string
+	// PnpmSnapshots are, for a version 9 pnpm file, the snapshot keys without a leading `/` by the
+	// `packages:` key they belong to, as pnpmSkipKey writes it, and PnpmSnapshotsPartial is set
+	// when the file has more snapshots than are kept, so an entry's list can lack some.
+	PnpmSnapshots        map[string][]string
+	PnpmSnapshotsPartial bool
 }
 
 // maxEntriesPerFile bounds the artifacts, and so the rows, one lockfile contributes, so a file's
@@ -447,6 +472,8 @@ type candidate struct {
 	// have as resolved, and add derives it otherwise from a git or local location, or from a
 	// remote location when there is no integrity record.
 	identity string
+	// pnpmKeys, pnpmBases and pnpmSnapshotBases are lockEntry's.
+	pnpmKeys, pnpmBases, pnpmSnapshotBases []string
 	// locationUnread marks a location the parser could not read and left out of resolved, such as
 	// a Yarn `__archiveUrl` that does not decode. It is counted in DroppedValues as a withheld
 	// location is, and the entry is still listed.
@@ -539,7 +566,9 @@ func (gathered *collector) add(found candidate) {
 	entry := lockEntry{Name: found.name, Version: found.version,
 		LockfileVersion: lockfileVersion, Relationship: found.relationship,
 		DependencyType: found.dependencyType, Kind: kind, Host: resolved.Host,
-		IntegrityRecorded: recorded, Integrity: integrity, InstallScript: found.installScript}
+		IntegrityRecorded: recorded, Integrity: integrity, InstallScript: found.installScript,
+		pnpmKeys: found.pnpmKeys, pnpmBases: found.pnpmBases,
+		pnpmSnapshotBases: found.pnpmSnapshotBases}
 	if !seen {
 		if !ok {
 			gathered.result.DroppedValues++
@@ -570,6 +599,9 @@ func (gathered *collector) add(found candidate) {
 	if found.lockfileVersion == "" {
 		merged.LockfileVersion = strings.Clone(gathered.lockfileVersion)
 	}
+	merged.pnpmKeys = append(merged.pnpmKeys, entry.pnpmKeys...)
+	merged.pnpmBases = append(merged.pnpmBases, entry.pnpmBases...)
+	merged.pnpmSnapshotBases = append(merged.pnpmSnapshotBases, entry.pnpmSnapshotBases...)
 	if relationshipRank[entry.Relationship] > relationshipRank[merged.Relationship] {
 		merged.Relationship = entry.Relationship
 	}

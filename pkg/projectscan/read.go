@@ -1,6 +1,8 @@
 package projectscan
 
 import (
+	"path/filepath"
+
 	"github.com/macadmins/osquery-extension/pkg/devclients"
 	"github.com/macadmins/osquery-extension/pkg/fsscan"
 )
@@ -23,7 +25,9 @@ type sourceFile[F any] struct {
 	present bool
 }
 
-// readSource reads and parses one source file in a project.
+// readSource reads and parses one source file in a project. file is a path relative to the
+// project root, such as package-lock.json or node_modules/.package-lock.json, and every component
+// of it is opened with symlinks refused.
 //
 // A file that is absent yields nothing. That is the common case -- most recorded projects do not
 // have the file, and a project list records directories that have since been deleted -- and a
@@ -31,14 +35,22 @@ type sourceFile[F any] struct {
 // fsscan.ReadLinkTarget accepts its target, which is then read with every check a source file
 // gets, so a dangling link is absent, a hard-linked target is refused, and an oversized target
 // is too large. A link it does not follow keeps the refusal, whatever the target is, and the
-// project itself is local, so its other file is still listed.
+// project itself is local, so its other file is still listed. Only the last component is
+// followed: the link is read in the directory that contains it, and a symlinked directory on the
+// way, such as a node_modules that is a link, keeps the refusal.
 func (scan Scanner[E, P, F]) readSource(home, owner string, homeStorage fsscan.ErrClass,
 	project devclients.Project, file string) sourceFile[F] {
 	seams := scan.seams()
 	data, err := fsscan.ReadProjectFile(home, project.Rel, file,
 		seams.ReadOpts(scan.MaxFileSize, owner))
+	// A component on the way that is a regular file, such as a file named node_modules, means the
+	// path cannot exist, so the source is absent.
+	if fsscan.IsNotDirectory(err) {
+		return sourceFile[F]{}
+	}
 	if fsscan.ClassifyError(err) == fsscan.ClassRefusedPath {
-		data, err = fsscan.ReadLinkTarget(home, homeStorage, project.Rel, file,
+		linkDir := filepath.Join(project.Rel, filepath.Dir(file))
+		data, err = fsscan.ReadLinkTarget(home, homeStorage, linkDir, filepath.Base(file),
 			seams.ReadOpts(scan.MaxFileSize, owner), seams.LinkChecks(), err)
 	}
 	if err != nil {

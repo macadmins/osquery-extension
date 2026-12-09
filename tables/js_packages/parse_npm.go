@@ -108,10 +108,21 @@ var npmDeclarationGroups = map[string]string{
 // layout. The version picks the one map that is read: `packages` for version 2 and 3, even when
 // it is empty, and `dependencies` for version 1 or for a version 2 or 3 file whose `packages` is
 // absent or null. The top level must be a JSON object.
+func parseNPM(data []byte) parseResult { return parseNPMLock(data, false) }
+
+// parseNPMHidden reads the packages of node_modules/.package-lock.json, the hidden lockfile npm 7
+// and later write after an install. It has the `packages` layout, keyed by install path, and no
+// entry for the project root and no `dependencies`, so no relationship is reported. npm 7.0 to
+// 8.0 write it at version 2, the one version their arborist (1.0.0 to 3.0.0) writes for any file,
+// and npm 8.1 and later at version 3 (`hiddenLockfile ? 3` in arborist 4.0.1's shrinkwrap.js), so
+// another version is not read.
+func parseNPMHidden(data []byte) parseResult { return parseNPMLock(data, true) }
+
+// parseNPMLock reads either. With hidden set, it admits only lockfile versions 2 and 3.
 //
 // The file is checked as JSON first, and then each record is decoded on its own, so the memory a
 // parse takes is bounded by maxRecordsPerFile rather than by the number of records in the file.
-func parseNPM(data []byte) parseResult {
+func parseNPMLock(data []byte, hidden bool) parseResult {
 	// npm reads the file through json-parse-even-better-errors, which removes a byte order mark.
 	data = devclients.StripBOM(data)
 	if result, malformed := malformedJSON(data); malformed {
@@ -130,17 +141,20 @@ func parseNPM(data []byte) parseResult {
 		return true
 	})
 	lockfileVersion := 0
-	if !isObject || (!jsonNull(versionRaw) && json.Unmarshal(versionRaw, &lockfileVersion) != nil) {
+	// npm writes the hidden lockfile only at version 2 or 3, so one without a version is not one.
+	if !isObject || (!jsonNull(versionRaw) && json.Unmarshal(versionRaw, &lockfileVersion) != nil) ||
+		(hidden && jsonNull(versionRaw)) {
 		return parseResult{Malformed: true}
 	}
-	if lockfileVersion < 0 || lockfileVersion > 3 {
+	if lockfileVersion < 0 || lockfileVersion > 3 || (hidden && lockfileVersion < 2) {
 		return parseResult{Unsupported: true}
 	}
 	// Only the map that is read is checked, so a version 2 or 3 file with `packages` is not
 	// refused for a `dependencies` value npm does not read.
 	// arborist's Shrinkwrap.load reads `dependencies` as version 1's tree when `packages` is absent
-	// or null, at any version, and `"packages": {}` lists nothing.
-	legacy := lockfileVersion < 2 || jsonNull(packagesRaw)
+	// or null, at any version, and `"packages": {}` lists nothing. npm writes the hidden lockfile
+	// with `packages` and without `dependencies`, and it is read for `packages` only.
+	legacy := lockfileVersion < 2 || (!hidden && jsonNull(packagesRaw))
 	if legacy && !jsonObjectOrNull(dependenciesRaw) {
 		return parseResult{Malformed: true}
 	}

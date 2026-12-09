@@ -395,8 +395,8 @@ func TestANamedProjectIsReadAlone(t *testing.T) {
 	got := warnings(rows)
 	// Checked against the words themselves, not the catalog that produced them.
 	if len(got) != 1 || got[0] != warnSentences[projectscan.WarnNamedPathNoRows] ||
-		!strings.Contains(got[0], "no package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock or bun.lock") ||
-		!strings.Contains(got[0], "its lockfiles list no packages or were not read") {
+		!strings.Contains(got[0], "no package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, bun.lock or install record") ||
+		!strings.Contains(got[0], "its lockfiles and install records list no packages or were not read") {
 		t.Errorf("warnings = %v, want one project_path_without_rows naming every lockfile", got)
 	}
 }
@@ -639,7 +639,8 @@ func TestEveryWarningHasASentence(t *testing.T) {
 		}
 	}
 	for _, code := range []warnCode{warnLockfileMalformed, warnLockfileUnsupported, warnBinaryBunLockfile,
-		warnEntriesTruncated, warnWorkspacesTruncated, warnEntriesDropped, warnValuesDropped, projectscan.WarnSourceUnreadable,
+		warnEntriesTruncated, warnWorkspacesTruncated, warnEntriesDropped, warnPnpmModulesUnread,
+		warnPnpScriptUnread, warnPnpDataMissing, warnValuesDropped, projectscan.WarnSourceUnreadable,
 		projectscan.WarnSourceLinkRefused, projectscan.WarnSourceTooLarge, projectscan.WarnProjectRefused,
 		projectscan.WarnSourceUserspaceFS, projectscan.WarnSourceCloudPlaceholder} {
 		if warnSentences[code] == "" {
