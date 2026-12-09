@@ -1,0 +1,48 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "js_packages",
+    srcs = [
+        "discover.go",
+        "js_packages.go",
+        "parse.go",
+        "parse_bun.go",
+        "parse_npm.go",
+        "parse_pnpm.go",
+        "parse_yarn.go",
+        "warnings.go",
+    ],
+    importpath = "github.com/macadmins/osquery-extension/tables/js_packages",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/devclients",
+        "//pkg/fsscan",
+        "//pkg/projectscan",
+        "//pkg/redact",
+        "//pkg/utils",
+        "@com_github_osquery_osquery_go//plugin/table",
+    ],
+)
+
+go_test(
+    name = "js_packages_test",
+    srcs = [
+        "js_packages_test.go",
+        "norace_test.go",
+        "owner_test.go",
+        "parse_test.go",
+        "race_test.go",
+        "real_fixtures_test.go",
+        "refusal_unix_test.go",
+        "refusal_windows_test.go",
+    ],
+    data = glob(["testdata/**"]),
+    embed = [":js_packages"],
+    deps = [
+        "//pkg/fsscan",
+        "//pkg/projectscan",
+        "//pkg/testutil",
+        "//pkg/utils",
+        "@com_github_osquery_osquery_go//plugin/table",
+    ],
+)

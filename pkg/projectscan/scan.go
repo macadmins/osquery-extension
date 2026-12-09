@@ -71,6 +71,7 @@ type Scanner[E Entry, P, F any] struct {
 	// file that is absent or unusable is the zero F. Build leaves Home, ProjectPath and
 	// ScanComplete to the scan, which sets them: a project's rows are complete unless a finding
 	// about any of its files, or a stop before all were read, says otherwise.
+	// With CompletePerSource, Build sets each row's SourceFile to the file it comes from.
 	Build func(project devclients.Project, values []F) []Row[E, P]
 	// Publish renders a row as the strings osquery receives, so the output cap measures what is
 	// returned rather than what is stored.
@@ -81,6 +82,13 @@ type Scanner[E Entry, P, F any] struct {
 	// it so the readable ones are not mistaken for the whole project, and a table that reads one
 	// file sets it, because there is nothing else the refusal could be reported beside.
 	ReportRefusedLink bool
+	// CompletePerSource makes a listed row's ScanComplete describe its own source file: a finding
+	// about one file marks only the rows Build gave that file as SourceFile, so a malformed file
+	// leaves the rows of the project's other files complete. A stop that is not about one file, such
+	// as a cap, the time budget or a cancellation, still marks every row of the project incomplete.
+	// A table whose rows each come from one file sets it. Left false, a finding about any file
+	// marks every row of the project incomplete, for a table whose rows combine several files.
+	CompletePerSource bool
 	// Observe is an optional per-project check that reads nothing, such as the presence of a
 	// related file. The scan counts the projects it reports true for, and notes ObserveCode with
 	// that count after the project rows.
