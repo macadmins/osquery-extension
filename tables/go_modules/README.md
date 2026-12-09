@@ -362,6 +362,10 @@ A query that reaches a cap or the budget is one to narrow, for example to one ac
 - A named path in the published form that no row matches gets a warning row that carries the path exactly as the query wrote it, so the filter keeps it; see "About a `project_path` the query names" under "Warning codes". A path inside an account's home gets `project_path_without_rows` under each such account with no row at it, so two accounts that share a home are answered separately, and any other path gets `project_path_outside_scanned_homes`, with an empty `user`, or under each user a `user` constraint names. A literal longer than 1,024 bytes, which no row can carry, gets no row and is not read for.
 - Equality only, and all of it or none, as for `user`.
 
+### `IN` lists on osquery before 5.24.1
+
+`user` and `project_path` are declared with `OptimizedColumn`, so `WHERE user IN ('alice', 'bob')` reaches the generator as one call with every value, and the caps and the budget apply to the query as a whole. osquery before 5.24.1 ([osquery#9230](https://github.com/osquery/osquery/pull/9230)) drops that list when it runs the table again for the same query plan, which happens when the table is the inner side of a join that rescans it. Every scan after the first then reads as unconstrained: only recorded projects are read, and roster findings carry no `user`, so a named project that no client records, and a finding under a requested account, are missing from those scans. On those versions, use `=` rather than `IN` on the inner side of such a join, or run osquery 5.24.1 or later. The join with `users` below scans this table once, as the outer loop, and is not affected.
+
 ## Joining with `users`
 
 Put this table first and join with `LEFT JOIN`. SQLite keeps the left side of a `LEFT JOIN` as the outer loop, so the table is scanned once, and every row of the table is kept, including the diagnostic rows about no single account, such as `accounts_home_unusable`, which have no `uid`:

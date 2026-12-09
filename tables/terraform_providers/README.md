@@ -236,6 +236,10 @@ Two accounts in osquery's `users` table can have the same home directory, such a
 - A named path in the reported form that no row matches gets a warning row that contains the path exactly as the query wrote it, so the filter keeps it: `project_path_without_rows` under each account whose home contains the path and has no row at it, and `project_path_outside_scanned_homes` for any other path. A path not written in the reported form gets `project_path_not_published_form`. A path that redaction would change, or one longer than 1,024 bytes, gets no row and is not read for.
 - Equality only, and all of it or none, as for `user`.
 
+### `IN` lists on osquery before 5.24.1
+
+`user` and `project_path` are declared with `OptimizedColumn`, so `WHERE user IN ('alice', 'bob')` reaches the generator as one call with every value, and the caps and the budget apply to the query as a whole. osquery before 5.24.1 ([osquery#9230](https://github.com/osquery/osquery/pull/9230)) drops that list when it runs the table again for the same query plan, which happens when the table is the inner side of a join that rescans it. Every scan after the first then reads as unconstrained: only recorded projects are read, and roster findings carry no `user`, so a named project that no client records, and a finding under a requested account, are missing from those scans. On those versions, use `=` rather than `IN` on the inner side of such a join, or run osquery 5.24.1 or later. The join with `users` below scans this table once, as the outer loop, and is not affected.
+
 ## Joining with `users`
 
 Put this table first and join with `LEFT JOIN`. SQLite keeps the left side of a `LEFT JOIN` as the outer loop, so the table is scanned once, and every row of the table is kept, including the diagnostic rows about no single account, such as `accounts_home_unusable`, which have no `uid`:
