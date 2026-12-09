@@ -1,10 +1,10 @@
 package alt_system_info
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +19,80 @@ import (
 // panic is reported under.
 const TableName = "alt_system_info"
 
-func GetCPUType(cmder utils.CmdRunner) (string, error) {
-	buf, err := cmder.RunCmd("machine")
-	if err != nil {
-		return "", fmt.Errorf("could not run machine command: %w", err)
+// Sysctl reads kernel values by name, as the sysctl command does.
+type Sysctl interface {
+	String(name string) (string, error)
+	Uint32(name string) (uint32, error)
+	Uint64(name string) (uint64, error)
+}
+
+// System is where the table reads the values it no longer gets from the machine, sysctl, hostname and scutil commands.
+type System struct {
+	Sysctl Sysctl
+	// Hostname returns the kernel hostname, as os.Hostname does.
+	Hostname func() (string, error)
+	// PreferencesPlist is the path of the system preferences that hold ComputerName and LocalHostName.
+	PreferencesPlist string
+}
+
+// PreferencesPlistPath is where the system persists ComputerName and LocalHostName, which scutil --get reads.
+const PreferencesPlistPath = "/Library/Preferences/SystemConfiguration/preferences.plist"
+
+// NewSystem returns the System backed by the running host.
+func NewSystem() System {
+	return System{
+		Sysctl:           hostSysctl{},
+		Hostname:         os.Hostname,
+		PreferencesPlist: PreferencesPlistPath,
 	}
-	return strings.TrimSpace(string(buf)), nil
+}
+
+// Mach CPU types and subtypes from <mach/machine.h>.
+const (
+	cpuArchABI64 = 0x01000000
+
+	CPUTypeX8664 uint32 = 7 | cpuArchABI64
+	CPUTypeARM64 uint32 = 12 | cpuArchABI64
+
+	cpuSubtypeMask = 0xff000000
+
+	cpuSubtypeX8664H         = 8
+	cpuSubtypeARM64V8        = 1
+	CPUSubtypeARM64E  uint32 = 2
+)
+
+// CPUTypeName returns the architecture name the machine command prints for a Mach CPU type and subtype.
+// The capability bits in the top byte of the subtype (such as the pointer authentication ABI version) are ignored.
+// A subtype with no name of its own gets the name of its CPU type, and an unknown CPU type is "unknown".
+func CPUTypeName(cpuType, cpuSubtype uint32) string {
+	switch cpuType {
+	case CPUTypeARM64:
+		switch cpuSubtype &^ cpuSubtypeMask {
+		case CPUSubtypeARM64E:
+			return "arm64e"
+		case cpuSubtypeARM64V8:
+			return "arm64v8"
+		}
+		return "arm64"
+	case CPUTypeX8664:
+		if cpuSubtype&^cpuSubtypeMask == cpuSubtypeX8664H {
+			return "x86_64h"
+		}
+		return "x86_64"
+	}
+	return "unknown"
+}
+
+func GetCPUType(sysctl Sysctl) (string, error) {
+	cpuType, err := sysctl.Uint32("hw.cputype")
+	if err != nil {
+		return "", fmt.Errorf("could not read hw.cputype: %w", err)
+	}
+	cpuSubtype, err := sysctl.Uint32("hw.cpusubtype")
+	if err != nil {
+		return "", fmt.Errorf("could not read hw.cpusubtype: %w", err)
+	}
+	return CPUTypeName(cpuType, cpuSubtype), nil
 }
 
 type IORegData struct {
@@ -76,39 +144,30 @@ type SysctlData struct {
 	PhysicalMemory   string
 }
 
-func GetSysctlData(cmder utils.CmdRunner) (*SysctlData, error) {
-	keys := []string{
-		"machdep.cpu.brand_string",
-		"machdep.cpu.core_count",
-		"machdep.cpu.thread_count",
-		"hw.memsize",
-	}
-
-	buf, err := cmder.RunCmd("sysctl", keys...)
+func GetSysctlData(sysctl Sysctl) (*SysctlData, error) {
+	brand, err := sysctl.String("machdep.cpu.brand_string")
 	if err != nil {
-		return nil, fmt.Errorf("could not run sysctl command: %w", err)
+		return nil, fmt.Errorf("could not read machdep.cpu.brand_string: %w", err)
+	}
+	cores, err := sysctl.Uint32("machdep.cpu.core_count")
+	if err != nil {
+		return nil, fmt.Errorf("could not read machdep.cpu.core_count: %w", err)
+	}
+	threads, err := sysctl.Uint32("machdep.cpu.thread_count")
+	if err != nil {
+		return nil, fmt.Errorf("could not read machdep.cpu.thread_count: %w", err)
+	}
+	memory, err := sysctl.Uint64("hw.memsize")
+	if err != nil {
+		return nil, fmt.Errorf("could not read hw.memsize: %w", err)
 	}
 
-	s := bufio.NewScanner(bytes.NewReader(buf))
-	data := new(SysctlData)
-	for s.Scan() {
-		line := s.Text()
-		parts := strings.Split(line, ":")
-		if len(parts) != 2 {
-			continue
-		}
-		switch strings.TrimSpace(parts[0]) {
-		case "machdep.cpu.brand_string":
-			data.CPUBrand = strings.TrimSpace(parts[1])
-		case "machdep.cpu.core_count":
-			data.CPUPhysicalCores = strings.TrimSpace(parts[1])
-		case "machdep.cpu.thread_count":
-			data.CPULogicalCores = strings.TrimSpace(parts[1])
-		case "hw.memsize":
-			data.PhysicalMemory = strings.TrimSpace(parts[1])
-		}
-	}
-	return data, nil
+	return &SysctlData{
+		CPUBrand:         strings.TrimSpace(brand),
+		CPUPhysicalCores: strconv.FormatUint(uint64(cores), 10),
+		CPULogicalCores:  strconv.FormatUint(uint64(threads), 10),
+		PhysicalMemory:   strconv.FormatUint(memory, 10),
+	}, nil
 }
 
 type HostData struct {
@@ -117,38 +176,78 @@ type HostData struct {
 	LocalHostname string
 }
 
-func GetHostData(cmder utils.CmdRunner) (*HostData, error) {
-	data := new(HostData)
+// systemPreferences is the part of the system preferences plist that holds the host names.
+type systemPreferences struct {
+	System struct {
+		System struct {
+			ComputerName string `plist:"ComputerName"`
+		} `plist:"System"`
+		Network struct {
+			HostNames struct {
+				LocalHostName string `plist:"LocalHostName"`
+			} `plist:"HostNames"`
+		} `plist:"Network"`
+	} `plist:"System"`
+}
 
-	var wg errgroup.Group
-	wg.Go(utils.RecoverWorker(TableName, func() error {
-		buf, err := cmder.RunCmd("hostname")
-		if err != nil {
-			return fmt.Errorf("could not run hostname command: %w", err)
-		}
-		data.Hostname = strings.TrimSpace(string(buf))
-		return nil
-	}))
+func parsePreferences(data []byte) (*systemPreferences, error) {
+	prefs := new(systemPreferences)
+	if err := plist.Unmarshal(data, prefs); err != nil {
+		return nil, fmt.Errorf("could not unmarshal preferences plist: %w", err)
+	}
+	return prefs, nil
+}
 
-	wg.Go(utils.RecoverWorker(TableName, func() error {
-		buf, err := cmder.RunCmd("scutil", "--get", "ComputerName")
-		if err != nil {
-			return fmt.Errorf("could not run scutil --get ComputerName command: %w", err)
-		}
-		data.ComputerName = strings.TrimSpace(string(buf))
-		return nil
-	}))
+// ComputerNameFromPreferencesPlist returns System/System/ComputerName from the system preferences plist, which is what scutil --get ComputerName prints. Like scutil, it fails when the name is not set.
+func ComputerNameFromPreferencesPlist(data []byte) (string, error) {
+	prefs, err := parsePreferences(data)
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(prefs.System.System.ComputerName)
+	if name == "" {
+		return "", fmt.Errorf("ComputerName is not set")
+	}
+	return name, nil
+}
 
-	wg.Go(utils.RecoverWorker(TableName, func() error {
-		buf, err := cmder.RunCmd("scutil", "--get", "LocalHostName")
-		if err != nil {
-			return fmt.Errorf("could not run scutil --get LocalHostname command: %w", err)
-		}
-		data.LocalHostname = strings.TrimSpace(string(buf))
-		return nil
-	}))
+// LocalHostNameFromPreferencesPlist returns System/Network/HostNames/LocalHostName from the system preferences plist, which is what scutil --get LocalHostName prints. Like scutil, it fails when the name is not set.
+func LocalHostNameFromPreferencesPlist(data []byte) (string, error) {
+	prefs, err := parsePreferences(data)
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(prefs.System.Network.HostNames.LocalHostName)
+	if name == "" {
+		return "", fmt.Errorf("LocalHostName is not set")
+	}
+	return name, nil
+}
 
-	return data, wg.Wait()
+func GetHostData(system System) (*HostData, error) {
+	hostname, err := system.Hostname()
+	if err != nil {
+		return nil, fmt.Errorf("could not get hostname: %w", err)
+	}
+
+	buf, err := os.ReadFile(system.PreferencesPlist)
+	if err != nil {
+		return nil, fmt.Errorf("could not read %s: %w", system.PreferencesPlist, err)
+	}
+	computerName, err := ComputerNameFromPreferencesPlist(buf)
+	if err != nil {
+		return nil, fmt.Errorf("could not get computer name: %w", err)
+	}
+	localHostname, err := LocalHostNameFromPreferencesPlist(buf)
+	if err != nil {
+		return nil, fmt.Errorf("could not get local hostname: %w", err)
+	}
+
+	return &HostData{
+		Hostname:      strings.TrimSpace(hostname),
+		ComputerName:  computerName,
+		LocalHostname: localHostname,
+	}, nil
 }
 
 func AltSystemInfoColumns() []table.ColumnDefinition {
@@ -226,6 +325,7 @@ func AltSystemInfoGenerate(ctx context.Context, queryContext table.QueryContext,
 	return GenerateInfo(
 		ctx,
 		utils.NewRunner().Runner,
+		NewSystem(),
 		utils.SocketClienter(socketPath),
 		globalCache,
 	)
@@ -234,6 +334,7 @@ func AltSystemInfoGenerate(ctx context.Context, queryContext table.QueryContext,
 func GenerateInfo(
 	ctx context.Context,
 	runner utils.CmdRunner,
+	system System,
 	clienter utils.OsqueryClienter,
 	cache *Cache,
 ) ([]map[string]string, error) {
@@ -281,7 +382,7 @@ func GenerateInfo(
 	if cache.CPUType == "" {
 		wg.Go(utils.RecoverWorker(TableName, func() error {
 			var err error
-			cache.CPUType, err = GetCPUType(runner)
+			cache.CPUType, err = GetCPUType(system.Sysctl)
 			if err != nil {
 				return fmt.Errorf("could not get cpu type: %w", err)
 			}
@@ -303,7 +404,7 @@ func GenerateInfo(
 	if cache.SysctlData == nil {
 		wg.Go(utils.RecoverWorker(TableName, func() error {
 			var err error
-			cache.SysctlData, err = GetSysctlData(runner)
+			cache.SysctlData, err = GetSysctlData(system.Sysctl)
 			if err != nil {
 				return fmt.Errorf("could not get sysctl data: %w", err)
 			}
@@ -314,7 +415,7 @@ func GenerateInfo(
 	if time.Since(cache.lastHost) > 5*time.Minute {
 		wg.Go(utils.RecoverWorker(TableName, func() error {
 			var err error
-			cache.HostData, err = GetHostData(runner)
+			cache.HostData, err = GetHostData(system)
 			if err != nil {
 				return fmt.Errorf("could not get host data: %w", err)
 			}

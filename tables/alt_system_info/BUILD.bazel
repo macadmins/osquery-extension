@@ -2,7 +2,11 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "alt_system_info",
-    srcs = ["alt_system_info.go"],
+    srcs = [
+        "alt_system_info.go",
+        "sysctl_darwin.go",
+        "sysctl_other.go",
+    ],
     importpath = "github.com/macadmins/osquery-extension/tables/alt_system_info",
     visibility = ["//visibility:public"],
     deps = [
@@ -10,12 +14,24 @@ go_library(
         "@com_github_micromdm_plist//:plist",
         "@com_github_osquery_osquery_go//plugin/table",
         "@org_golang_x_sync//errgroup",
-    ],
+    ] + select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@io_bazel_rules_go//go/platform:ios": [
+            "@org_golang_x_sys//unix",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_test(
     name = "alt_system_info_test",
-    srcs = ["alt_system_info_test.go"],
+    srcs = [
+        "alt_system_info_darwin_test.go",
+        "alt_system_info_other_test.go",
+        "alt_system_info_test.go",
+    ],
     deps = [
         ":alt_system_info",
         "//pkg/utils",
