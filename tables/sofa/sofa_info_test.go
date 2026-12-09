@@ -148,55 +148,6 @@ func TestGetVersionFromResponse(t *testing.T) {
 	}
 }
 
-func TestProcessContextConstraints(t *testing.T) {
-	queryContext := table.QueryContext{
-		Constraints: map[string]table.ConstraintList{
-			"url": {
-				Constraints: []table.Constraint{
-					{
-						Operator:   table.OperatorEquals,
-						Expression: "http://testurl.com",
-					},
-				},
-			},
-			"os_version": {
-				Constraints: []table.Constraint{
-					{
-						Operator:   table.OperatorEquals,
-						Expression: "14.5.1",
-					},
-				},
-			},
-		},
-	}
-
-	url, osVersion := processContextConstraints(queryContext)
-
-	assert.Equal(t, "http://testurl.com", url)
-	assert.Equal(t, "14.5.1", osVersion)
-}
-
-func TestProcessContextConstraintsDefaultsAndIgnoresNonEquals(t *testing.T) {
-	url, osVersion := processContextConstraints(table.QueryContext{})
-	assert.Equal(t, SofaV1URL, url)
-	assert.Empty(t, osVersion)
-
-	url, osVersion = processContextConstraints(table.QueryContext{
-		Constraints: map[string]table.ConstraintList{
-			"url": {Constraints: []table.Constraint{{
-				Operator:   table.OperatorLike,
-				Expression: "ignored",
-			}}},
-			"os_version": {Constraints: []table.Constraint{{
-				Operator:   table.OperatorGreaterThan,
-				Expression: "14",
-			}}},
-		},
-	})
-	assert.Equal(t, SofaV1URL, url)
-	assert.Empty(t, osVersion)
-}
-
 func TestBuildSecurityReleaseInfoOutput(t *testing.T) {
 	securityReleases := []SecurityRelease{
 		{
@@ -233,15 +184,15 @@ func TestBuildSecurityReleaseInfoOutput(t *testing.T) {
 // osquery for this host's version through the clienter they are given, and report a client that
 // cannot be opened.
 func TestQueriesAskOsqueryThroughTheClienter(t *testing.T) {
-	server := setup()
-	defer teardown(server)
+	server := setupTestServer()
+	defer server.Close()
 	queryContext := table.QueryContext{Constraints: map[string]table.ConstraintList{
 		"url": {Constraints: []table.Constraint{{Operator: table.OperatorEquals, Expression: server.URL}}},
 	}}
 	clienter := &utils.MockOsqueryClienter{Data: map[string][]map[string]string{
 		"SELECT * FROM os_version;": {{"version": "14.4.1"}},
 	}}
-	options := []Option{WithCacheDir(t.TempDir()), WithUserAgent("test")}
+	options := []Option{WithURL(server.URL), WithUserAgent("test")}
 
 	rows, err := securityReleaseInfo(context.Background(), queryContext, clienter, options...)
 	assert.NoError(t, err)
@@ -274,4 +225,41 @@ func TestQueriesWithCancelledContextOpenNoClient(t *testing.T) {
 	_, err = unpatchedCVEs(ctx, table.QueryContext{}, clienter)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, clienter.Opened)
+}
+
+func TestSOFATablesFilterByConfiguredURL(t *testing.T) {
+	server := setupTestServer()
+	defer server.Close()
+	ctx := t.Context()
+	options := []Option{WithURL(server.URL), WithUserAgent("test")}
+	query := table.QueryContext{Constraints: map[string]table.ConstraintList{
+		"url": {Constraints: []table.Constraint{
+			{Operator: table.OperatorEquals, Expression: "https://other.example.test/feed.json"},
+		}},
+	}}
+
+	// A mismatched URL returns no rows before a socket or a feed is needed.
+	rows, err := SofaSecurityReleaseInfoGenerate(ctx, query, "", options...)
+	assert.NoError(t, err)
+	assert.Empty(t, rows)
+	rows, err = SofaUnpatchedCVEsGenerate(ctx, query, "", options...)
+	assert.NoError(t, err)
+	assert.Empty(t, rows)
+
+	query.Constraints["url"] = table.ConstraintList{Constraints: []table.Constraint{
+		{Operator: table.OperatorEquals, Expression: server.URL},
+	}}
+	query.Constraints["os_version"] = table.ConstraintList{Constraints: []table.Constraint{
+		{Operator: table.OperatorEquals, Expression: "14.4.0"},
+	}}
+	rows, err = SofaSecurityReleaseInfoGenerate(ctx, query, "", options...)
+	assert.NoError(t, err)
+	if assert.NotEmpty(t, rows) {
+		assert.Equal(t, server.URL, rows[0]["url"])
+	}
+	rows, err = SofaUnpatchedCVEsGenerate(ctx, query, "", options...)
+	assert.NoError(t, err)
+	if assert.NotEmpty(t, rows) {
+		assert.Equal(t, server.URL, rows[0]["url"])
+	}
 }

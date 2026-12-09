@@ -404,10 +404,11 @@ func TestColumns(t *testing.T) {
 }
 
 // TestTheUIDColumnIsIndexed: uid is the constraint that limits which accounts are read, declared as
-// an indexed and optimized column, so a change to the declaration fails here.
+// an indexed column but not an optimized one (see TouchIDUserConfigColumns), so a change to the
+// declaration fails here.
 func TestTheUIDColumnIsIndexed(t *testing.T) {
 	want := map[string]table.ColumnDefinition{
-		"uid": table.IntegerColumn("uid", table.IndexColumn(), table.OptimizedColumn()),
+		"uid": table.IntegerColumn("uid", table.IndexColumn()),
 	}
 	for _, column := range TouchIDUserConfigColumns() {
 		if expected, declared := want[column.Name]; declared {

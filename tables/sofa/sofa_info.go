@@ -133,27 +133,26 @@ func SofaSecurityReleaseInfoGenerate(ctx context.Context, queryContext table.Que
 // version when the query names none.
 func securityReleaseInfo(ctx context.Context, queryContext table.QueryContext,
 	clienter utils.OsqueryClienter, clientOpts ...Option) ([]map[string]string, error) {
-	url, osVersion := processContextConstraints(queryContext)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	client, err := NewSofaClient(clientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesFeedURL(queryContext, client.endpoint) {
+		return nil, nil
+	}
 
+	osVersion := osVersionConstraint(queryContext)
 	if osVersion == "" {
-		var err error
 		osVersion, err = currentOSVersion(ctx, clienter)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	defaultOpts := []Option{
-		WithURL(url),
-	}
-	clientOpts = append(clientOpts, defaultOpts...)
-
-	client, err := NewSofaClient(clientOpts...)
-	if err != nil {
-		return nil, err
-	}
-
-	root, err := client.downloadSofaJSON()
+	root, err := client.downloadSofaJSON(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +163,7 @@ func securityReleaseInfo(ctx context.Context, queryContext table.QueryContext,
 		return nil, err
 	}
 
-	return buildSecurityReleaseInfoOutput(securityReleases, osVersion, url), nil
+	return buildSecurityReleaseInfoOutput(securityReleases, osVersion, client.endpoint), nil
 }
 
 func buildSecurityReleaseInfoOutput(securityReleases []SecurityRelease, osVersion, url string) []map[string]string {
@@ -184,29 +183,24 @@ func buildSecurityReleaseInfoOutput(securityReleases []SecurityRelease, osVersio
 	return results
 }
 
-func processContextConstraints(queryContext table.QueryContext) (string, string) {
-	url := SofaV1URL
-	if constraintList, present := queryContext.Constraints["url"]; present {
-		// 'url' is in the where clause
-		for _, constraint := range constraintList.Constraints {
-			// =
-			if constraint.Operator == table.OperatorEquals {
-				url = constraint.Expression
-			}
+// A URL constraint can filter the configured feed but cannot choose a feed.
+func matchesFeedURL(queryContext table.QueryContext, endpoint string) bool {
+	for _, constraint := range queryContext.Constraints["url"].Constraints {
+		if constraint.Operator == table.OperatorEquals && constraint.Expression != endpoint {
+			return false
 		}
 	}
-	osVersion := ""
-	if constraintList, present := queryContext.Constraints["os_version"]; present {
-		// 'os_version' is in the where clause
-		for _, constraint := range constraintList.Constraints {
-			// =
-			if constraint.Operator == table.OperatorEquals {
-				osVersion = constraint.Expression
-			}
-		}
-	}
+	return true
+}
 
-	return url, osVersion
+func osVersionConstraint(queryContext table.QueryContext) string {
+	osVersion := ""
+	for _, constraint := range queryContext.Constraints["os_version"].Constraints {
+		if constraint.Operator == table.OperatorEquals {
+			osVersion = constraint.Expression
+		}
+	}
+	return osVersion
 }
 
 func getSecurityReleaseInfoForOSVersion(root Root, osVersion string) ([]SecurityRelease, error) {

@@ -33,46 +33,26 @@ func SofaUnpatchedCVEsGenerate(ctx context.Context, queryContext table.QueryCont
 // when the query names none.
 func unpatchedCVEs(ctx context.Context, queryContext table.QueryContext,
 	clienter utils.OsqueryClienter, opts ...Option) ([]map[string]string, error) {
-	url := SofaV1URL
-	if constraintList, present := queryContext.Constraints["url"]; present {
-		// 'url' is in the where clause
-		for _, constraint := range constraintList.Constraints {
-			// =
-			if constraint.Operator == table.OperatorEquals {
-				url = constraint.Expression
-			}
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	osVersion := ""
-	if constraintList, present := queryContext.Constraints["os_version"]; present {
-		// 'os_version' is in the where clause
-		for _, constraint := range constraintList.Constraints {
-			// =
-			if constraint.Operator == table.OperatorEquals {
-				osVersion = constraint.Expression
-			}
-		}
+	client, err := NewSofaClient(opts...)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesFeedURL(queryContext, client.endpoint) {
+		return nil, nil
 	}
 
+	osVersion := osVersionConstraint(queryContext)
 	if osVersion == "" {
-		var err error
 		osVersion, err = currentOSVersion(ctx, clienter)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	defaultOpts := []Option{
-		WithURL(url),
-	}
-	opts = append(opts, defaultOpts...)
-
-	client, err := NewSofaClient(opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	root, err := client.downloadSofaJSON()
+	root, err := client.downloadSofaJSON(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +71,7 @@ func unpatchedCVEs(ctx context.Context, queryContext table.QueryContext,
 			"cve":                unpatchedCVE.CVE,
 			"patched_version":    unpatchedCVE.PatchedVersion,
 			"actively_exploited": strconv.FormatBool(unpatchedCVE.ActivelyExploited),
-			"url":                url,
+			"url":                client.endpoint,
 		})
 	}
 
