@@ -1,0 +1,27 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "powerdhistory",
+    srcs = [
+        "asl.go",
+        "powerd_history.go",
+    ],
+    importpath = "github.com/macadmins/osquery-extension/tables/powerdhistory",
+    visibility = ["//visibility:public"],
+    deps = ["@com_github_osquery_osquery_go//plugin/table"],
+)
+
+go_test(
+    name = "powerdhistory_test",
+    srcs = [
+        "asl_test.go",
+        "powerd_history_test.go",
+    ],
+    data = glob(["testdata/**"]),
+    embed = [":powerdhistory"],
+    deps = [
+        "@com_github_osquery_osquery_go//plugin/table",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+    ],
+)

@@ -23,6 +23,7 @@ import (
 	"github.com/macadmins/osquery-extension/tables/munki"
 	"github.com/macadmins/osquery-extension/tables/networkquality"
 	"github.com/macadmins/osquery-extension/tables/pendingappleupdates"
+	"github.com/macadmins/osquery-extension/tables/powerdhistory"
 	"github.com/macadmins/osquery-extension/tables/privileges"
 	"github.com/macadmins/osquery-extension/tables/puppet"
 	"github.com/macadmins/osquery-extension/tables/socpower"
@@ -138,6 +139,7 @@ func main() {
 			newTable("munki_installs", munki.MunkiInstallsColumns(), munki.MunkiInstallsGenerate),
 			newTable("network_quality", networkquality.NetworkQualityColumns(), networkquality.NetworkQualityGenerate),
 			newTable("pending_apple_updates", pendingappleupdates.PendingAppleUpdatesColumns(), pendingappleupdates.PendingAppleUpdatesGenerate),
+			newTable("macos_powerd_history", powerdhistory.PowerdHistoryColumns(), powerdhistory.PowerdHistoryGenerate),
 			newTable("privileges_events", privileges.PrivilegesEventsColumns(), privileges.PrivilegesEventsGenerate),
 			newTable("macadmins_unified_log", unifiedlog.UnifiedLogColumns(), unifiedlog.UnifiedLogGenerate),
 			newTable("macos_rsr", macosrsr.MacOSRsrColumns(), macosrsr.MacOSRsrGenerate),
