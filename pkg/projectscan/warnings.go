@@ -71,6 +71,10 @@ const (
 	WarnSourceLinkRefused Code = "source_link_refused"
 	WarnSourceTooLarge    Code = "source_too_large"
 	WarnSourceUnusable    Code = "source_unusable"
+	// WarnSourceCloudPlaceholder is reported only by a Scanner with CompletePerSource, which
+	// lists a project's other files beside a file whose content a cloud storage provider stores.
+	// It is a finding about that file, not a description of where the project is stored.
+	WarnSourceCloudPlaceholder Code = "source_cloud_placeholder"
 )
 
 // Vocabulary names what a table reads and lists, so the shared sentences describe it in the
@@ -182,6 +186,8 @@ var sentenceTemplates = map[Code]string{
 		"records is missing from this project's rows",
 	WarnSourceUnusable: "this {file} could not be parsed, so what it records is missing from " +
 		"this project's rows",
+	WarnSourceCloudPlaceholder: "the content of this {file} is stored by a cloud storage provider " +
+		"and was not read, so its {items} are missing from this project's rows",
 }
 
 // Catalogue returns the sentences a table renders: the scan's, in the table's vocabulary, and

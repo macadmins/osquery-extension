@@ -15,6 +15,7 @@ import (
 	"github.com/macadmins/osquery-extension/tables/fileline"
 	"github.com/macadmins/osquery-extension/tables/filevaultusers"
 	gomodules "github.com/macadmins/osquery-extension/tables/go_modules"
+	jspackages "github.com/macadmins/osquery-extension/tables/js_packages"
 	"github.com/macadmins/osquery-extension/tables/localnetworkpermissions"
 	macosprofiles "github.com/macadmins/osquery-extension/tables/macos_profiles"
 	"github.com/macadmins/osquery-extension/tables/macosrsr"
@@ -91,10 +92,10 @@ func main() {
 	// If there were windows only tables, they would go here
 	// }
 
-	// mcp_servers and go_modules are not darwin-only: pkg/fsscan has a symlink-refusing
-	// backend for POSIX (iterated openat with O_NOFOLLOW) and for Windows (os.Root plus a
-	// reparse-point check and a post-open identity re-check), and the per-user client
-	// locations in pkg/devclients resolve per OS. Platforms with neither backend report
+	// mcp_servers and the tables built on pkg/projectscan are not darwin-only: pkg/fsscan has a
+	// symlink-refusing backend for POSIX (iterated openat with O_NOFOLLOW) and for Windows
+	// (os.Root plus a reparse-point check and a post-open identity re-check), and the per-user
+	// client locations in pkg/devclients resolve per OS. Platforms with neither backend report
 	// unsupported rather than degrading, so these tables are registered where they can answer
 	// safely and left unregistered where they cannot.
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" || runtime.GOOS == "linux" {
@@ -112,6 +113,11 @@ func main() {
 			"terraform_providers", terraformproviders.TerraformProvidersColumns(),
 			func(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
 				return terraformproviders.TerraformProvidersGenerate(ctx, queryContext, *flSocketPath)
+			}))
+		plugins = append(plugins, newTable(
+			"js_packages", jspackages.JSPackagesColumns(),
+			func(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
+				return jspackages.JSPackagesGenerate(ctx, queryContext, *flSocketPath)
 			}))
 	}
 

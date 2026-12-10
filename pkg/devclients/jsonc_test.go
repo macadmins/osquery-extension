@@ -19,6 +19,8 @@ func TestStripJSONC(t *testing.T) {
 		{"slash inside string", `{"url": "https://example.com"}`, `{"url": "https://example.com"}`},
 		{"escaped quote in string", `{"a": "he said \"hi\" // joke"}`, `{"a": "he said \"hi\" // joke"}`},
 		{"line comment at EOF", `{"a": 1} // trailing`, `{"a": 1} `},
+		// A block comment's line breaks are kept, so each line stays at its number.
+		{"multi-line block comment", "{/* one\ntwo\r\nthree */\"a\": 1}", "{ \n\n\"a\": 1}"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

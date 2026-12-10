@@ -139,6 +139,12 @@ func (scan Scanner[E, P, F]) DiscoverHome(ctx context.Context, account fsscan.Us
 				break
 			}
 			files[index] = scan.readSource(home, owner, homeStorage, project, file)
+			// With CompletePerSource each row describes one file, so a file whose content a
+			// provider stores is a finding about that file, and the project's other files are
+			// still read.
+			if files[index].cloudStored && scan.CompletePerSource {
+				files[index] = sourceFile[F]{findings: []Warning{{Code: WarnSourceCloudPlaceholder}}}
+			}
 			if files[index].cloudStored {
 				break
 			}
@@ -149,7 +155,8 @@ func (scan Scanner[E, P, F]) DiscoverHome(ctx context.Context, account fsscan.Us
 		}
 		if cloudStored {
 			// A source file whose content is not on this disk: the project is stored with its
-			// provider, and a partial listing from the other file would misdescribe it.
+			// provider, and a partial listing from the other file would misdescribe it, because
+			// each row's columns can come from several files.
 			storedElsewhere[fsscan.ClassCloudPlaceholder]++
 			continue
 		}
@@ -240,14 +247,23 @@ func (scan Scanner[E, P, F]) DiscoverHome(ctx context.Context, account fsscan.Us
 // projectRows turns a project's parsed files into rows: the table's listed rows, followed by the
 // findings about each file in order, one diagnostic row each. A finding about any file marks
 // every listed row for the project incomplete, because each row's columns can come from several
-// files. A file that is absent is not a finding: a project with no go.sum has rows with empty
-// go.sum columns, and they are complete.
+// files. With CompletePerSource, a finding marks only the listed rows whose SourceFile is that
+// file, and a listed row with no SourceFile Files names takes the project's completeness. A file
+// that is absent is not a finding: a project with no go.sum has rows with empty go.sum columns,
+// and they are complete. A row Build marks Incomplete, and a diagnostic row Build returns, is
+// incomplete whatever the findings.
 func (scan Scanner[E, P, F]) projectRows(home string, project devclients.Project,
 	files []sourceFile[F]) []Row[E, P] {
 	values := make([]F, len(files))
 	complete, findings := true, 0
+	// sourceComplete maps each file Files names to whether it had no finding.
+	sourceComplete := make(map[string]bool, len(files))
 	for index, file := range files {
 		values[index] = file.value
+		if scan.Noted != nil && len(file.findings) > 0 {
+			values[index] = scan.Noted(file.value)
+		}
+		sourceComplete[scan.Files[index]] = len(file.findings) == 0
 		if len(file.findings) > 0 {
 			complete = false
 			findings += len(file.findings)
@@ -257,6 +273,10 @@ func (scan Scanner[E, P, F]) projectRows(home string, project devclients.Project
 	rows := make([]Row[E, P], 0, len(listed)+findings)
 	for _, r := range listed {
 		r.Home, r.ProjectPath, r.ScanComplete = home, project.Abs, complete
+		if ownComplete, named := sourceComplete[r.SourceFile]; scan.CompletePerSource && named {
+			r.ScanComplete = ownComplete
+		}
+		r.ScanComplete = r.ScanComplete && !r.Incomplete && r.Entry.Listed()
 		rows = append(rows, r)
 	}
 	for index, file := range files {

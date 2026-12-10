@@ -84,8 +84,22 @@ var distinctiveTokenRe = regexp.MustCompile(strings.Join([]string{
 }, "|"))
 
 // ContainsDistinctiveToken reports whether s contains a credential format that ordinary
-// identifiers do not share. Every format it matches, String also redacts.
-func ContainsDistinctiveToken(s string) bool { return distinctiveTokenRe.MatchString(s) }
+// identifiers do not share. Every format it matches, String also redacts. Every match contains
+// one of distinctiveMarkers, so a value with none of them skips the regular expression.
+func ContainsDistinctiveToken(s string) bool {
+	for _, marker := range distinctiveMarkers {
+		if strings.Contains(s, marker) {
+			return distinctiveTokenRe.MatchString(s)
+		}
+	}
+	return false
+}
+
+// distinctiveMarkers are the literal prefixes of distinctiveTokenRe's alternatives.
+var distinctiveMarkers = []string{
+	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xox", "sk-ant-", "sk-proj-",
+	"AKIA", "ASIA", "AIza", "eyJ",
+}
 
 // String returns s with any known-token-shape substrings replaced with
 // the [REDACTED] marker. Idempotent.
