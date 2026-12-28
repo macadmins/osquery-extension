@@ -20,6 +20,7 @@ import (
 	"github.com/macadmins/osquery-extension/tables/macosrsr"
 	mcpservers "github.com/macadmins/osquery-extension/tables/mcp_servers"
 	"github.com/macadmins/osquery-extension/tables/mdm"
+	"github.com/macadmins/osquery-extension/tables/memorystatus"
 	"github.com/macadmins/osquery-extension/tables/munki"
 	"github.com/macadmins/osquery-extension/tables/networkquality"
 	"github.com/macadmins/osquery-extension/tables/pendingappleupdates"
@@ -162,6 +163,7 @@ func main() {
 			),
 			newTable("macos_thermal_pressure", thermalthrottling.ThermalPressureColumns(), thermalthrottling.ThermalPressureGenerate),
 			newTable("macos_soc_power", socpower.SocPowerColumns(), socpower.SocPowerGenerate),
+			newTable("macos_memorystatus", memorystatus.MemorystatusColumns(), memorystatus.MemorystatusGenerate),
 			newTable("touchid_system_config", touchid.TouchIDSystemConfigColumns(), touchid.TouchIDSystemConfigGenerate),
 			newTable("touchid_user_config", touchid.TouchIDUserConfigColumns(), touchid.TouchIDUserConfigGenerate),
 		}
