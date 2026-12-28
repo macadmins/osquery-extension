@@ -3,16 +3,15 @@ package mdm
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/macadmins/osquery-extension/pkg/utils"
 	"github.com/osquery/osquery-go/plugin/table"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func withMDMProfileFunc(t *testing.T, fn func() (*profilesOutput, error)) {
@@ -33,7 +32,7 @@ func withMDMProfileStatusFunc(t *testing.T, fn func(utils.FileSystem) (profileSt
 	})
 }
 
-func withDEPStatusFunc(t *testing.T, fn func(profileStatus, utils.FileSystem) depStatus) {
+func withDEPStatusFunc(t *testing.T, fn func(profileStatus) depStatus) {
 	t.Helper()
 	original := getDEPStatusFunc
 	getDEPStatusFunc = fn
@@ -107,7 +106,7 @@ func TestMDMInfoGenerate(t *testing.T) {
 	withMDMProfileStatusFunc(t, func(fs utils.FileSystem) (profileStatus, error) {
 		return profileStatus{DEPEnrolled: true, UserApproved: true}, nil
 	})
-	withDEPStatusFunc(t, func(status profileStatus, fs utils.FileSystem) depStatus {
+	withDEPStatusFunc(t, func(status profileStatus) depStatus {
 		return depStatus{DEPCapable: true}
 	})
 
@@ -137,7 +136,7 @@ func TestMDMInfoGenerateUnenrolledWhenProfileMissing(t *testing.T) {
 	withMDMProfileStatusFunc(t, func(fs utils.FileSystem) (profileStatus, error) {
 		return profileStatus{}, errors.New("status unsupported")
 	})
-	withDEPStatusFunc(t, func(status profileStatus, fs utils.FileSystem) depStatus {
+	withDEPStatusFunc(t, func(status profileStatus) depStatus {
 		return depStatus{}
 	})
 
@@ -157,6 +156,101 @@ func TestMDMInfoGenerateErrorsWhenProfilesCannotStart(t *testing.T) {
 	results, err := MDMInfoGenerate(context.Background(), table.QueryContext{})
 	assert.ErrorIs(t, err, syscall.EAGAIN)
 	assert.Nil(t, results)
+}
+
+// The testdata directories hold the hint files macOS leaves in /var/db/ConfigurationProfiles/Settings: "assigned" and "not-assigned" are laid out as on Macs with and without an activation record, the others as a Mac that only has the record files.
+func TestDEPCapableFromRecordFound(t *testing.T) {
+	for _, dir := range []string{
+		"assigned",
+		"record-found",
+		"has-flag-alone",
+		// The record from Setup Assistant said not found, but a later check found one.
+		"assigned-after-setup",
+		// A check that failed, for example on an offline boot, must not hide the record.
+		"no-flag-record-found",
+		"both-flags",
+	} {
+		t.Run(dir, func(t *testing.T) {
+			depCapable, err := readActivationRecordHints(filepath.Join("testdata", dir))
+			require.NoError(t, err)
+			require.NotNil(t, depCapable)
+			assert.True(t, *depCapable)
+			assert.True(t, getDEPStatusAt(profileStatus{}, filepath.Join("testdata", dir)).DEPCapable)
+		})
+	}
+}
+
+func TestDEPCapableFromRecordNotFound(t *testing.T) {
+	for _, dir := range []string{
+		"not-assigned",
+		"record-not-found",
+		// A record holding CloudConfigFetchError is one the server did not recognize.
+		"fetch-error",
+	} {
+		t.Run(dir, func(t *testing.T) {
+			depCapable, err := readActivationRecordHints(filepath.Join("testdata", dir))
+			require.NoError(t, err)
+			require.NotNil(t, depCapable)
+			assert.False(t, *depCapable)
+			assert.False(t, getDEPStatusAt(profileStatus{}, filepath.Join("testdata", dir)).DEPCapable)
+		})
+	}
+}
+
+// Without hint files the answer is unknown, and the table reports "false" for it as it always has. A .cloudConfigTimerCheck on its own is not a hint.
+func TestDEPCapableNoHintFiles(t *testing.T) {
+	for _, dir := range []string{filepath.Join("testdata", "no-hints"), t.TempDir()} {
+		depCapable, err := readActivationRecordHints(dir)
+		require.NoError(t, err)
+		assert.Nil(t, depCapable)
+		assert.False(t, getDEPStatusAt(profileStatus{}, dir).DEPCapable)
+	}
+
+	withMDMProfileFunc(t, func() (*profilesOutput, error) { return &profilesOutput{}, nil })
+	withMDMProfileStatusFunc(t, func(utils.FileSystem) (profileStatus, error) { return profileStatus{}, nil })
+	withDEPStatusFunc(t, func(status profileStatus) depStatus {
+		return getDEPStatusAt(status, filepath.Join("testdata", "no-hints"))
+	})
+	results, err := MDMInfoGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]string{{"enrolled": "false", "dep_capable": "false"}}, results)
+}
+
+// A hint that cannot be checked is not a "no": the answer is unknown.
+func TestDEPCapableUnreadableHints(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
+
+	depCapable, err := readActivationRecordHints(notADir)
+	assert.Error(t, err)
+	assert.Nil(t, depCapable)
+	assert.False(t, getDEPStatusAt(profileStatus{}, notADir).DEPCapable)
+}
+
+// A Mac enrolled through ADE is DEP capable whatever the hint files say.
+func TestDEPCapableWhenDEPEnrolled(t *testing.T) {
+	assert.True(t, getDEPStatusAt(profileStatus{DEPEnrolled: true}, filepath.Join("testdata", "not-assigned")).DEPCapable)
+}
+
+// The Mac here is not DEP enrolled and has no recent .cloudConfigTimerCheck, which is when the table used to run profiles show. dep_capable comes from the hint files instead.
+func TestMDMInfoGenerateReadsDEPCapableFromHints(t *testing.T) {
+	withRunProfilesListCmd(t, func() ([]byte, error) {
+		return []byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>_computerlevel</key><array/></dict></plist>`), nil
+	})
+	withRunProfilesStatusCmd(t, func() ([]byte, error) {
+		return []byte("Enrolled via DEP: No\nMDM enrollment: No\n"), nil
+	})
+	// Stat /usr/bin/profiles is answered by a mock, so the host does not matter.
+	withMDMProfileStatusFunc(t, func(utils.FileSystem) (profileStatus, error) {
+		return getMDMProfileStatus(utils.MockFileSystem{FileExists: true})
+	})
+	withDEPStatusFunc(t, func(status profileStatus) depStatus {
+		return getDEPStatusAt(status, filepath.Join("testdata", "assigned"))
+	})
+
+	results, err := MDMInfoGenerate(context.Background(), table.QueryContext{})
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]string{{"enrolled": "false", "dep_capable": "true"}}, results)
 }
 
 func TestGetMDMProfile(t *testing.T) {
@@ -233,42 +327,12 @@ func TestGetDEPStatus(t *testing.T) {
 		UserApproved: true,
 	}
 
-	fs := utils.MockFileSystem{FileExists: true, Err: nil}
-
-	depStatus := getDEPStatus(status, fs)
+	depStatus := getDEPStatus(status)
 
 	assert.NotNil(t, depStatus)
 }
 
-// TestHasCheckedCloudConfigInPast24Hours tests the hasCheckedCloudConfigInPast24Hours function
-func TestHasCheckedCloudConfigInPast24Hours(t *testing.T) {
-	cases := []struct {
-		name                string
-		cloudConfigContents string
-		want                bool
-	}{
-		{"empty contents", "", false},
-		{"invalid xml", "invalid", false},
-		{"date in the past", generateCloudConfigContents(time.Now().Add(-48 * time.Hour)), false},
-		{"date in the last 24 hours", generateCloudConfigContents(time.Now().Add(-1 * time.Hour)), true},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			tmpFile, err := os.CreateTemp(t.TempDir(), "")
-			fs := utils.OSFileSystem{}
-			assert.NoError(t, err)
-			_, err = tmpFile.WriteString(c.cloudConfigContents)
-			assert.NoError(t, err)
-			defer func() {
-				assert.NoError(t, os.Remove(tmpFile.Name()))
-			}()
-			assert.Equal(t, c.want, hasCheckedCloudConfigInPast24Hours(tmpFile.Name(), fs))
-		})
-	}
-}
-
-// TestGetCachedDEPStatus tests the getCachedDEPStatus function
+// TestGetCachedDEPStatus tests the cachedDEPStatus function
 func TestGetCachedDEPStatus(t *testing.T) {
 	record := func(t *testing.T, key string) string {
 		path := filepath.Join(t.TempDir(), ".cloudConfigRecordFound")
@@ -281,34 +345,16 @@ func TestGetCachedDEPStatus(t *testing.T) {
 		return path
 	}
 	missing := filepath.Join(t.TempDir(), "absent")
-	fs := utils.OSFileSystem{}
 
 	// A record without CloudConfigFetchError is a device the server recognized.
-	assert.True(t, cachedDEPStatus(fs, missing, record(t, "ConfigurationURL")))
+	assert.True(t, cachedDEPStatus(record(t, "ConfigurationURL")))
 	// CloudConfigFetchError means the serial was not recognized.
-	assert.False(t, cachedDEPStatus(fs, missing, record(t, "CloudConfigFetchError")))
-	// The not-found marker decides it before the record is read.
-	notFound := record(t, "ConfigurationURL")
-	assert.False(t, cachedDEPStatus(fs, notFound, record(t, "ConfigurationURL")))
+	assert.False(t, cachedDEPStatus(record(t, "CloudConfigFetchError")))
 	// No record, or one that is not a plist, is not DEP capable.
-	assert.False(t, cachedDEPStatus(fs, missing, missing))
+	assert.False(t, cachedDEPStatus(missing))
 	garbled := filepath.Join(t.TempDir(), "garbled")
 	if err := os.WriteFile(garbled, []byte("not a plist"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	assert.False(t, cachedDEPStatus(fs, missing, garbled))
-}
-
-func generateCloudConfigContents(t time.Time) string {
-	template := `
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-        <key>lastCloudConfigCheckTime</key>
-        <date>%s</date>
-</dict>
-</plist>
-  `
-	return fmt.Sprintf(template, t.Format("2006-01-02T15:04:05Z"))
+	assert.False(t, cachedDEPStatus(garbled))
 }
