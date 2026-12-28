@@ -51,6 +51,7 @@ go_library(
         "//tables/macosrsr",
         "//tables/mcp_servers",
         "//tables/mdm",
+        "//tables/memorystatus",
         "//tables/munki",
         "//tables/networkquality",
         "//tables/pendingappleupdates",
