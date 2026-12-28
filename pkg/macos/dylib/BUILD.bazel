@@ -1,0 +1,37 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dylib",
+    srcs = [
+        "doc.go",
+        "dylib_darwin.go",
+    ],
+    importpath = "github.com/macadmins/osquery-extension/pkg/macos/dylib",
+    visibility = ["//visibility:public"],
+    deps = select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "@com_github_ebitengine_purego//:purego",
+        ],
+        "@io_bazel_rules_go//go/platform:ios": [
+            "@com_github_ebitengine_purego//:purego",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+go_test(
+    name = "dylib_test",
+    srcs = ["dylib_darwin_test.go"],
+    embed = [":dylib"],
+    deps = select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "@com_github_stretchr_testify//assert",
+            "@com_github_stretchr_testify//require",
+        ],
+        "@io_bazel_rules_go//go/platform:ios": [
+            "@com_github_stretchr_testify//assert",
+            "@com_github_stretchr_testify//require",
+        ],
+        "//conditions:default": [],
+    }),
+)

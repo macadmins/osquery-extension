@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/macadmins/osquery-extension/pkg/macos/security"
 	"github.com/macadmins/osquery-extension/pkg/utils"
 	"github.com/micromdm/plist"
 	"github.com/osquery/osquery-go/plugin/table"
@@ -68,7 +69,7 @@ func AuthDBGenerate(ctx context.Context, queryContext table.QueryContext) ([]map
 		}
 	}
 
-	rights, err := getRules(r, ruleNames)
+	rights, err := getRules(security.RightDefinition, ruleNames)
 	if err != nil {
 		return nil, err
 	}
@@ -92,11 +93,12 @@ func processContextConstraints(queryContext table.QueryContext) []string {
 	return ruleNames
 }
 
-func getRules(r utils.Runner, ruleNames []string) ([]AuthDBRight, error) {
+// getRules reads each right through Security.framework with definition. Any error fails the whole call: Security.framework that cannot be loaded, a missing right, or a call that timed out (or was not made because an earlier one is still out).
+func getRules(definition func(string) ([]byte, error), ruleNames []string) ([]AuthDBRight, error) {
 	var rights []AuthDBRight
 
 	for _, ruleName := range ruleNames {
-		rule, err := getRule(r, ruleName)
+		rule, err := getRule(definition, ruleName)
 		if err != nil {
 			return nil, err
 		}
@@ -156,8 +158,9 @@ func getRuleNames(r utils.Runner) ([]string, error) {
 	return ruleNames, nil
 }
 
-func getRule(r utils.Runner, ruleName string) (AuthDBRight, error) {
-	output, err := r.Runner.RunCmd("/usr/bin/security", "authorizationdb", "read", ruleName)
+// getRule parses the plist Security.framework writes for a right, which is the one security authorizationdb read prints.
+func getRule(definition func(string) ([]byte, error), ruleName string) (AuthDBRight, error) {
+	output, err := definition(ruleName)
 	if err != nil {
 		return AuthDBRight{}, err
 	}

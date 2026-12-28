@@ -1,0 +1,41 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "corefoundation",
+    srcs = [
+        "corefoundation_darwin.go",
+        "doc.go",
+    ],
+    importpath = "github.com/macadmins/osquery-extension/pkg/macos/corefoundation",
+    visibility = ["//visibility:public"],
+    deps = select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "//pkg/macos/dylib",
+        ],
+        "@io_bazel_rules_go//go/platform:ios": [
+            "//pkg/macos/dylib",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+go_test(
+    name = "corefoundation_test",
+    srcs = ["corefoundation_darwin_test.go"],
+    embed = [":corefoundation"],
+    deps = select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "//pkg/macos/dylib",
+            "@com_github_micromdm_plist//:plist",
+            "@com_github_stretchr_testify//assert",
+            "@com_github_stretchr_testify//require",
+        ],
+        "@io_bazel_rules_go//go/platform:ios": [
+            "//pkg/macos/dylib",
+            "@com_github_micromdm_plist//:plist",
+            "@com_github_stretchr_testify//assert",
+            "@com_github_stretchr_testify//require",
+        ],
+        "//conditions:default": [],
+    }),
+)
