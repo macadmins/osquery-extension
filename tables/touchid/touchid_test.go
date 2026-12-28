@@ -1,7 +1,11 @@
 package touchid
 
 import (
+	"encoding/base64"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/macadmins/osquery-extension/pkg/utils"
@@ -30,9 +34,19 @@ Operation performed successfully.`
 // `bioutil -c -s` (root): one line per enrolled user.
 const allCounts = "User 501:\t1 biometric template(s)\nUser 503:\t2 biometric template(s)\nOperation performed successfully."
 
-// `sysctl -n hw.model` output: the SoC / model identifier, with a trailing
-// newline (reported as secure_enclave).
-const sysctlModel = "Mac16,5\n"
+// The hw.model sysctl: the SoC / model identifier (reported as secure_enclave).
+const sysctlModel = "Mac16,5"
+
+// fakeModel is the injected hw.model reader.
+func fakeModel() (string, error) { return sysctlModel, nil }
+
+// accounts is a fake local account source.
+func accounts(uids ...string) uidLister {
+	return func() ([]string, error) { return uids, nil }
+}
+
+// localAccounts is the default fake local account source: two human accounts.
+var localAccounts = accounts("501", "503")
 
 const dsclUsers = "_mbsetupuser  248\nroot  0\nalice  501\nbob  503\n"
 
@@ -122,7 +136,6 @@ func TestIORegClassPresent(t *testing.T) {
 func systemRunner(builtinIOReg, mesaIOReg string) utils.MultiMockCmdRunner {
 	return utils.MultiMockCmdRunner{
 		Commands: map[string]utils.MockCmdRunner{
-			"/usr/sbin/sysctl -n hw.model":                  {Output: sysctlModel},
 			"/usr/bin/bioutil -r -s":                        {Output: systemBioutil},
 			"/usr/sbin/ioreg -a -r -c AppleBiometricSensor": {Output: builtinIOReg},
 			"/usr/sbin/ioreg -a -r -c AppleMesaAccessory":   {Output: mesaIOReg},
@@ -133,7 +146,7 @@ func systemRunner(builtinIOReg, mesaIOReg string) utils.MultiMockCmdRunner {
 func TestGetSystemConfig_BuiltInSensor(t *testing.T) {
 	t.Parallel()
 	// Laptop: built-in AppleBiometricSensor present.
-	cfg, err := GetSystemConfig(systemRunner(ioregOneNode, ioregNoNode))
+	cfg, err := GetSystemConfig(systemRunner(ioregOneNode, ioregNoNode), fakeModel)
 	require.NoError(t, err)
 	assert.Equal(t, "1", cfg.Compatible)
 	assert.Equal(t, "Mac16,5", cfg.SecureEnclave)
@@ -147,7 +160,7 @@ func TestGetSystemConfig_AccessorySensor(t *testing.T) {
 	t.Parallel()
 	// Desktop with a Magic Keyboard with Touch ID: no built-in sensor, but an
 	// AppleMesaAccessory node is present.
-	cfg, err := GetSystemConfig(systemRunner(ioregNoNode, ioregOneNode))
+	cfg, err := GetSystemConfig(systemRunner(ioregNoNode, ioregOneNode), fakeModel)
 	require.NoError(t, err)
 	assert.Equal(t, "0", cfg.Builtin)
 	assert.Equal(t, "1", cfg.SensorPresent)
@@ -156,7 +169,7 @@ func TestGetSystemConfig_AccessorySensor(t *testing.T) {
 func TestGetSystemConfig_NoSensor(t *testing.T) {
 	t.Parallel()
 	// Keyboard-less Mac mini / Studio: no sensor of any kind.
-	cfg, err := GetSystemConfig(systemRunner(ioregNoNode, ioregNoNode))
+	cfg, err := GetSystemConfig(systemRunner(ioregNoNode, ioregNoNode), fakeModel)
 	require.NoError(t, err)
 	assert.Equal(t, "0", cfg.Builtin)
 	assert.Equal(t, "0", cfg.SensorPresent)
@@ -172,13 +185,12 @@ func TestGetSystemConfig_CompatibleFromValue(t *testing.T) {
 	bioutilOff := "System Touch ID configuration:\n\tBiometrics functionality: 0\n\tBiometrics for unlock: 0\nOperation performed successfully."
 	runner := utils.MultiMockCmdRunner{
 		Commands: map[string]utils.MockCmdRunner{
-			"/usr/sbin/sysctl -n hw.model":                  {Output: sysctlModel},
 			"/usr/bin/bioutil -r -s":                        {Output: bioutilOff},
 			"/usr/sbin/ioreg -a -r -c AppleBiometricSensor": {Output: ioregNoNode},
 			"/usr/sbin/ioreg -a -r -c AppleMesaAccessory":   {Output: ioregNoNode},
 		},
 	}
-	cfg, err := GetSystemConfig(runner)
+	cfg, err := GetSystemConfig(runner, fakeModel)
 	require.NoError(t, err)
 	assert.Equal(t, "0", cfg.Compatible)
 	assert.Equal(t, "0", cfg.Enabled)
@@ -189,18 +201,39 @@ func TestGetSystemConfig_BioutilError(t *testing.T) {
 	// bioutil fails, but the ioreg-derived columns must still be populated.
 	runner := utils.MultiMockCmdRunner{
 		Commands: map[string]utils.MockCmdRunner{
-			"/usr/sbin/sysctl -n hw.model":                  {Output: sysctlModel},
 			"/usr/bin/bioutil -r -s":                        {Err: errors.New("boom")},
 			"/usr/sbin/ioreg -a -r -c AppleBiometricSensor": {Output: ioregOneNode},
 			"/usr/sbin/ioreg -a -r -c AppleMesaAccessory":   {Output: ioregNoNode},
 		},
 	}
-	cfg, err := GetSystemConfig(runner)
+	cfg, err := GetSystemConfig(runner, fakeModel)
 	require.NoError(t, err)
 	assert.Equal(t, "Mac16,5", cfg.SecureEnclave)
 	assert.Equal(t, "0", cfg.Compatible) // unknown -> default 0
 	assert.Equal(t, "1", cfg.Builtin)
 	assert.Equal(t, "1", cfg.SensorPresent)
+}
+
+// A hw.model that cannot be read leaves secure_enclave empty and the rest of the row intact.
+func TestGetSystemConfig_ModelErrorLeavesEmpty(t *testing.T) {
+	t.Parallel()
+	cfg, err := GetSystemConfig(systemRunner(ioregOneNode, ioregNoNode), func() (string, error) {
+		return "", errors.New("sysctl failed")
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "", cfg.SecureEnclave)
+	assert.Equal(t, "1", cfg.Compatible)
+	assert.Equal(t, "1", cfg.SensorPresent)
+}
+
+// The model is trimmed, so a value with trailing whitespace reads as the bare identifier.
+func TestGetSystemConfig_ModelTrimmed(t *testing.T) {
+	t.Parallel()
+	cfg, err := GetSystemConfig(systemRunner(ioregOneNode, ioregNoNode), func() (string, error) {
+		return "Mac16,5\n", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Mac16,5", cfg.SecureEnclave)
 }
 
 func TestGetUserConfigs_AllAccounts(t *testing.T) {
@@ -209,8 +242,7 @@ func TestGetUserConfigs_AllAccounts(t *testing.T) {
 	// (its -r succeeds); the others' -r errors but their counts still report.
 	runner := utils.MultiMockCmdRunner{
 		Commands: map[string]utils.MockCmdRunner{
-			"/usr/bin/bioutil -c -s":                {Output: allCounts},
-			"/usr/bin/dscl . -list /Users UniqueID": {Output: "alice 501\ncarol 502\nbob 503\n"},
+			"/usr/bin/bioutil -c -s": {Output: allCounts},
 		},
 	}
 	perUser := func(uid string) ([]byte, error) {
@@ -221,7 +253,7 @@ func TestGetUserConfigs_AllAccounts(t *testing.T) {
 	}
 	exists := func(string) bool { return true }
 
-	configs, err := GetUserConfigs(runner, true, exists, nil, perUser)
+	configs, err := GetUserConfigs(runner, true, exists, nil, accounts("501", "502", "503"), perUser)
 	require.NoError(t, err)
 	require.Len(t, configs, 3)
 
@@ -252,7 +284,7 @@ func TestGetUserConfigs_ConstraintAndZeroForcesEffective(t *testing.T) {
 	perUser := func(string) ([]byte, error) { return []byte(userBioutil), nil }
 	exists := func(string) bool { return true }
 
-	configs, err := GetUserConfigs(runner, true, exists, []string{"501"}, perUser)
+	configs, err := GetUserConfigs(runner, true, exists, []string{"501"}, localAccounts, perUser)
 	require.NoError(t, err)
 	require.Len(t, configs, 1)
 	c := configs[0]
@@ -275,7 +307,7 @@ func TestGetUserConfigs_CountUnknownPreservesEffective(t *testing.T) {
 	perUser := func(string) ([]byte, error) { return []byte(userBioutil), nil }
 	exists := func(string) bool { return true }
 
-	configs, err := GetUserConfigs(runner, true, exists, []string{"501"}, perUser)
+	configs, err := GetUserConfigs(runner, true, exists, []string{"501"}, localAccounts, perUser)
 	require.NoError(t, err)
 	require.Len(t, configs, 1)
 	c := configs[0]
@@ -293,7 +325,7 @@ func TestGetUserConfigs_SkipsNonexistentUID(t *testing.T) {
 	perUser := func(string) ([]byte, error) { return nil, errors.New("nope") }
 	exists := func(string) bool { return false }
 
-	configs, err := GetUserConfigs(runner, true, exists, []string{"99999"}, perUser)
+	configs, err := GetUserConfigs(runner, true, exists, []string{"99999"}, localAccounts, perUser)
 	require.NoError(t, err)
 	assert.Empty(t, configs)
 }
@@ -301,20 +333,19 @@ func TestGetUserConfigs_SkipsNonexistentUID(t *testing.T) {
 func TestGetUserConfigs_NoSensorReturnsNoRows(t *testing.T) {
 	t.Parallel()
 	// A Mac with no usable Touch ID sensor (sensorPresent=false) must not emit
-	// any per-user rows, even though dscl can still enumerate local accounts and
+	// any per-user rows, even though the local accounts can still be enumerated and
 	// bioutil -c -s succeeds. User enumeration is independent of the hardware, so
 	// without this gate the table would report a row per account on a sensor-less
 	// Mac. This is handled in code (not punted to callers via touchid_sensor_present).
 	runner := utils.MultiMockCmdRunner{
 		Commands: map[string]utils.MockCmdRunner{
-			"/usr/bin/bioutil -c -s":                {Output: allCounts},
-			"/usr/bin/dscl . -list /Users UniqueID": {Output: "alice 501\nbob 503\n"},
+			"/usr/bin/bioutil -c -s": {Output: allCounts},
 		},
 	}
 	perUser := func(string) ([]byte, error) { return []byte(userBioutil), nil }
 	exists := func(string) bool { return true }
 
-	configs, err := GetUserConfigs(runner, false, exists, nil, perUser)
+	configs, err := GetUserConfigs(runner, false, exists, nil, localAccounts, perUser)
 	require.NoError(t, err)
 	assert.Empty(t, configs, "no rows when the Mac has no usable Touch ID sensor")
 }
@@ -330,7 +361,7 @@ func TestGetUserConfigs_NoSensorWithConstraintReturnsNoRows(t *testing.T) {
 	perUser := func(string) ([]byte, error) { return []byte(userBioutil), nil }
 	exists := func(string) bool { return true }
 
-	configs, err := GetUserConfigs(runner, false, exists, []string{"501"}, perUser)
+	configs, err := GetUserConfigs(runner, false, exists, []string{"501"}, localAccounts, perUser)
 	require.NoError(t, err)
 	assert.Empty(t, configs, "no rows even with a uid constraint when no sensor is present")
 }
@@ -421,4 +452,117 @@ func TestTheUIDColumnIsIndexed(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("columns %v are missing", want)
 	}
+}
+
+// dslocalRecord renders a dslocal user record as XML with the given uid values.
+func dslocalRecord(name string, uids ...string) []byte {
+	record := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n<key>name</key>\n<array><string>" + name + "</string></array>\n<key>uid</key>\n<array>"
+	for _, uid := range uids {
+		record += "<string>" + uid + "</string>"
+	}
+	return []byte(record + "</array>\n</dict>\n</plist>\n")
+}
+
+// dslocalBinaryRecord is a record in the binary plist form dslocal stores, for the account alice with uid 501, made with `plutil -convert binary1`.
+const dslocalBinaryRecord = "YnBsaXN0MDDSAQIDBVRuYW1lU3VpZKEEVWFsaWNloQZTNTAxCA0SFhgeIAAAAAAAAAEBAAAAAAAAAAcAAAAAAAAAAAAAAAAAAAAk"
+
+func writeFiles(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
+	}
+	return dir
+}
+
+func TestReadDslocalUIDs(t *testing.T) {
+	t.Parallel()
+	binary, err := base64.StdEncoding.DecodeString(dslocalBinaryRecord)
+	require.NoError(t, err)
+	dir := writeFiles(t, map[string][]byte{
+		"alice.plist":        binary,
+		"bob.plist":          dslocalRecord("bob", "503"),
+		"_mbsetupuser.plist": dslocalRecord("_mbsetupuser", "248"),
+		"root.plist":         dslocalRecord("root", "0"),
+		"transient.plist":    dslocalRecord("transient", "60001"),
+		"notanumber.plist":   dslocalRecord("odd", "abc"),
+		"nouid.plist":        []byte("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>"),
+		"broken.plist":       []byte("not a plist"),
+		"readme.txt":         dslocalRecord("ignored", "700"),
+	})
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "dir.plist"), 0o700))
+
+	uids, err := readDslocalUIDs(dir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"501", "503"}, uids)
+}
+
+func TestReadDslocalUIDs_MissingDirIsError(t *testing.T) {
+	t.Parallel()
+	_, err := readDslocalUIDs(filepath.Join(t.TempDir(), "absent"))
+	assert.Error(t, err)
+}
+
+func TestLocalUIDs(t *testing.T) {
+	t.Parallel()
+	dscl := utils.MultiMockCmdRunner{
+		Commands: map[string]utils.MockCmdRunner{
+			"/usr/bin/dscl . -list /Users UniqueID": {Output: dsclUsers},
+		},
+	}
+
+	t.Run("reads dslocal without running dscl", func(t *testing.T) {
+		dir := writeFiles(t, map[string][]byte{"carol.plist": dslocalRecord("carol", "502")})
+		uids, err := localUIDs(dir, utils.MultiMockCmdRunner{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"502"}, uids)
+	})
+
+	t.Run("an empty dslocal directory is no accounts, not a fallback", func(t *testing.T) {
+		uids, err := localUIDs(t.TempDir(), dscl)
+		require.NoError(t, err)
+		assert.Empty(t, uids)
+	})
+
+	t.Run("falls back to dscl when dslocal cannot be listed", func(t *testing.T) {
+		uids, err := localUIDs(filepath.Join(t.TempDir(), "absent"), dscl)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"501", "503"}, uids)
+	})
+
+	t.Run("a dscl error after the fallback is returned", func(t *testing.T) {
+		wantErr := errors.New("dscl failed")
+		runner := utils.MultiMockCmdRunner{
+			Commands: map[string]utils.MockCmdRunner{
+				"/usr/bin/dscl . -list /Users UniqueID": {Err: wantErr},
+			},
+		}
+		_, err := localUIDs(filepath.Join(t.TempDir(), "absent"), runner)
+		assert.ErrorIs(t, err, wantErr)
+	})
+}
+
+func TestGetUserConfigs_ListingErrorLeavesNoRows(t *testing.T) {
+	t.Parallel()
+	runner := utils.MultiMockCmdRunner{
+		Commands: map[string]utils.MockCmdRunner{
+			"/usr/bin/bioutil -c -s": {Output: allCounts},
+		},
+	}
+	failing := func() ([]string, error) { return nil, errors.New("cannot list accounts") }
+	perUser := func(string) ([]byte, error) { return []byte(userBioutil), nil }
+
+	configs, err := GetUserConfigs(runner, true, func(string) bool { return true }, nil, failing, perUser)
+	require.NoError(t, err)
+	assert.Empty(t, configs)
+}
+
+func TestHardwareModel(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "darwin" {
+		t.Skip("hw.model is read on macOS only")
+	}
+	model, err := hardwareModel()
+	require.NoError(t, err)
+	assert.NotEmpty(t, model)
 }

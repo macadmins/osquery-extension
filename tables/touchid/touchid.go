@@ -17,7 +17,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -30,7 +32,10 @@ const (
 	bioutilPath = "/usr/bin/bioutil"
 	ioregPath   = "/usr/sbin/ioreg"
 	dsclPath    = "/usr/bin/dscl"
-	sysctlPath  = "/usr/sbin/sysctl"
+
+	// dslocalUsersDir holds one plist per local account, which is what dscl reads for the local node.
+	// It is readable by root only.
+	dslocalUsersDir = "/var/db/dslocal/nodes/Default/users"
 )
 
 // minHumanUID / maxHumanUID are the inclusive bounds for real (non-system)
@@ -185,8 +190,9 @@ type SystemConfig struct {
 // GetSystemConfig builds the single touchid_system_config row. bioutil supplies
 // the compatibility/enabled/unlock flags; ioreg supplies the hardware-presence
 // flags. The two ioreg-derived columns are independent of bioutil, so they are
-// always populated even when bioutil fails.
-func GetSystemConfig(cmder utils.CmdRunner) (*SystemConfig, error) {
+// always populated even when bioutil fails. hwModel reads the hw.model sysctl;
+// it is injected so tests do not depend on the host.
+func GetSystemConfig(cmder utils.CmdRunner, hwModel func() (string, error)) (*SystemConfig, error) {
 	cfg := &SystemConfig{
 		Compatible:    "0",
 		Enabled:       "0",
@@ -195,11 +201,12 @@ func GetSystemConfig(cmder utils.CmdRunner) (*SystemConfig, error) {
 		SensorPresent: "0",
 	}
 
-	// secure_enclave is the SoC / model identifier (e.g. "Mac16,5"). sysctl
-	// returns it directly and cheaply; we avoid system_profiler here because it
-	// can take seconds and would add noticeable latency to every query.
-	if out, err := cmder.RunCmd(sysctlPath, "-n", "hw.model"); err == nil {
-		cfg.SecureEnclave = strings.TrimSpace(string(out))
+	// secure_enclave is the SoC / model identifier (e.g. "Mac16,5"). The hw.model
+	// sysctl returns it directly and cheaply; we avoid system_profiler here because
+	// it can take seconds and would add noticeable latency to every query. A sysctl
+	// that cannot be read leaves the column empty.
+	if model, err := hwModel(); err == nil {
+		cfg.SecureEnclave = strings.TrimSpace(model)
 	}
 
 	if out, err := cmder.RunCmd(bioutilPath, "-r", "-s"); err == nil {
@@ -253,7 +260,7 @@ func TouchIDSystemConfigColumns() []table.ColumnDefinition {
 // TouchIDSystemConfigGenerate is the osquery generate function for
 // touchid_system_config.
 func TouchIDSystemConfigGenerate(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
-	cfg, err := GetSystemConfig(utils.NewRunner().Runner)
+	cfg, err := GetSystemConfig(utils.NewRunner().Runner, hardwareModel)
 	if err != nil {
 		return nil, err
 	}
@@ -313,8 +320,7 @@ func parseLocalUIDs(out []byte) []string {
 		if len(fields) != 2 {
 			continue
 		}
-		n, err := strconv.Atoi(fields[1])
-		if err != nil || n < minHumanUID || n > maxHumanUID {
+		if !humanUID(fields[1]) {
 			continue
 		}
 		uids = append(uids, fields[1])
@@ -323,6 +329,64 @@ func parseLocalUIDs(out []byte) []string {
 		return nil
 	}
 	return uids
+}
+
+// humanUID reports whether uid is a decimal uid in the human-account range.
+func humanUID(uid string) bool {
+	n, err := strconv.Atoi(uid)
+	return err == nil && n >= minHumanUID && n <= maxHumanUID
+}
+
+// dslocalUser is the part of a dslocal user record this package reads. Every attribute in a record is an array of strings, and uid holds the account's UniqueID.
+type dslocalUser struct {
+	UID []string `plist:"uid"`
+}
+
+// readDslocalUIDs returns the uids of the real local accounts from the records in dir, in file name order. A record that cannot be read or parsed is skipped, as it has no uid to report; an error means dir itself could not be listed, as when the caller is not root.
+func readDslocalUIDs(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var uids []string
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".plist" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var record dslocalUser
+		if err := plist.Unmarshal(data, &record); err != nil {
+			continue
+		}
+		for _, uid := range record.UID {
+			if humanUID(uid) {
+				uids = append(uids, uid)
+			}
+		}
+	}
+	return uids, nil
+}
+
+// uidLister returns the uids of the real local accounts. It is injected so tests do not depend on the host's accounts.
+type uidLister func() ([]string, error)
+
+// defaultLocalUIDs lists the local accounts from the dslocal records, which is what `dscl . -list /Users UniqueID` reads and costs no process. When the records cannot be listed it runs dscl instead, which any user can run, so the table does not go empty where it used to work.
+func defaultLocalUIDs(cmder utils.CmdRunner) uidLister {
+	return func() ([]string, error) { return localUIDs(dslocalUsersDir, cmder) }
+}
+
+func localUIDs(dir string, cmder utils.CmdRunner) ([]string, error) {
+	if uids, err := readDslocalUIDs(dir); err == nil {
+		return uids, nil
+	}
+	out, err := cmder.RunCmd(dsclPath, ".", "-list", "/Users", "UniqueID")
+	if err != nil {
+		return nil, err
+	}
+	return parseLocalUIDs(out), nil
 }
 
 // uidExists is injected so tests don't depend on real local accounts.
@@ -355,20 +419,22 @@ type UserConfig struct {
 //     enabled-but-logged-out user is not misreported as disabled.
 //
 // sensorPresent gates the whole table: a Mac with no usable Touch ID sensor
-// emits no rows at all. User enumeration (dscl) is independent of the hardware,
+// emits no rows at all. User enumeration is independent of the hardware,
 // so without this gate a keyboard-less Mac mini/Studio would report a row per
 // local account with every Touch ID column NULL — noise that callers would have
 // to filter on touchid_system_config.touchid_sensor_present themselves. Handling
 // it here keeps that knowledge in one place.
 //
 // targetUIDs, when non-empty, restricts the rows (from a `WHERE uid =`
-// constraint); otherwise every real local account is reported. perUserRunner
-// runs `bioutil -r` as a given uid; it is injected for testability.
+// constraint); otherwise every real local account that listUIDs lists is
+// reported. perUserRunner runs `bioutil -r` as a given uid; both are injected
+// for testability.
 func GetUserConfigs(
 	cmder utils.CmdRunner,
 	sensorPresent bool,
 	exists uidExists,
 	targetUIDs []string,
+	listUIDs uidLister,
 	perUserRunner func(uid string) ([]byte, error),
 ) ([]*UserConfig, error) {
 	// No usable Touch ID sensor => no per-user Touch ID configuration to report.
@@ -386,8 +452,8 @@ func GetUserConfigs(
 
 	uids := targetUIDs
 	if len(uids) == 0 {
-		if out, err := cmder.RunCmd(dsclPath, ".", "-list", "/Users", "UniqueID"); err == nil {
-			uids = parseLocalUIDs(out)
+		if listed, err := listUIDs(); err == nil {
+			uids = listed
 		}
 	}
 
@@ -488,7 +554,7 @@ func TouchIDUserConfigGenerate(ctx context.Context, queryContext table.QueryCont
 		return nil, err
 	}
 
-	configs, err := GetUserConfigs(runner, sensorPresent, defaultUIDExists, uidConstraints(queryContext), defaultPerUserRunner(runner))
+	configs, err := GetUserConfigs(runner, sensorPresent, defaultUIDExists, uidConstraints(queryContext), defaultLocalUIDs(runner), defaultPerUserRunner(runner))
 	if err != nil {
 		return nil, err
 	}

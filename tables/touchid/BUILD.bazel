@@ -2,19 +2,34 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "touchid",
-    srcs = ["touchid.go"],
+    srcs = [
+        "sysctl_darwin.go",
+        "sysctl_other.go",
+        "touchid.go",
+    ],
     importpath = "github.com/macadmins/osquery-extension/tables/touchid",
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/utils",
         "@com_github_micromdm_plist//:plist",
         "@com_github_osquery_osquery_go//plugin/table",
-    ],
+    ] + select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@io_bazel_rules_go//go/platform:ios": [
+            "@org_golang_x_sys//unix",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_test(
     name = "touchid_test",
-    srcs = ["touchid_test.go"],
+    srcs = [
+        "sysctl_other_test.go",
+        "touchid_test.go",
+    ],
     embed = [":touchid"],
     deps = [
         "//pkg/utils",
