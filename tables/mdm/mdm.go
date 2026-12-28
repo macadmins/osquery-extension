@@ -6,10 +6,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/macadmins/osquery-extension/pkg/utils"
 	"github.com/micromdm/plist"
@@ -48,19 +47,21 @@ type profileStatus struct {
 }
 
 type depStatus struct {
-	DEPCapable  bool `json:"dep_capable"`
-	RateLimited bool `json:"rate_limited"`
+	DEPCapable bool `json:"dep_capable"`
 }
 
-type cloudConfigTimerCheck struct {
-	LastCloudConfigCheckTime time.Time `plist:"lastCloudConfigCheckTime"`
-}
+// cloudConfigSettingsDir is where macOS keeps what it last learned about the Mac's activation record.
+const cloudConfigSettingsDir = "/private/var/db/ConfigurationProfiles/Settings"
 
-const CloudConfigRecordFound = "/private/var/db/ConfigurationProfiles/Settings/.cloudConfigRecordFound"
+const CloudConfigRecordFound = cloudConfigSettingsDir + "/.cloudConfigRecordFound"
 
-const CloudConfigRecordNotFound = "/private/var/db/ConfigurationProfiles/Settings/.cloudConfigRecordNotFound"
+const CloudConfigRecordNotFound = cloudConfigSettingsDir + "/.cloudConfigRecordNotFound"
 
-const CloudConfigTimerCheck = "/private/var/db/ConfigurationProfiles/Settings/.cloudConfigTimerCheck"
+// Empty flag files. macOS writes one of the two when it checks for an activation record, which on the macOS 27 Macs checked it did shortly after boot.
+const (
+	cloudConfigHasActivationRecord = ".cloudConfigHasActivationRecord"
+	cloudConfigNoActivationRecord  = ".cloudConfigNoActivationRecord"
+)
 
 func MDMInfoColumns() []table.ColumnDefinition {
 	return []table.ColumnDefinition{
@@ -99,7 +100,7 @@ func MDMInfoGenerate(
 		userApproved = strconv.FormatBool(status.UserApproved)
 	}
 
-	depstatus := getDEPStatusFunc(status, fs)
+	depstatus := getDEPStatusFunc(status)
 	depCapable := strconv.FormatBool(depstatus.DEPCapable)
 
 	var enrollProfileItems []profileItem
@@ -216,91 +217,62 @@ func parseMDMProfileStatus(out []byte) (profileStatus, error) {
 	}, nil
 }
 
-// Either get the live DEP capability status, or return from the cache if needed.
-func getDEPStatus(status profileStatus, fs utils.FileSystem) depStatus {
+// getDEPStatus reports whether the Mac has an activation record, as macOS itself last found out. It does not ask Apple: profiles show -type enrollment would, and it is rate limited.
+func getDEPStatus(status profileStatus) depStatus {
 	if runtime.GOOS != "darwin" {
 		return depStatus{}
 	}
+	return getDEPStatusAt(status, cloudConfigSettingsDir)
+}
+
+// getDEPStatusAt is getDEPStatus reading the hint files in dir, so a test can stage them. When the hints do not say, the Mac is reported as not DEP capable, as it always has been.
+func getDEPStatusAt(status profileStatus, dir string) depStatus {
 	// if we are enrolled via dep, we are by definion dep capable
 	if status.DEPEnrolled {
 		return depStatus{DEPCapable: true}
 	}
-	var depstatus depStatus
-	hasAlreadyChecked := hasCheckedCloudConfigInPast24Hours(CloudConfigTimerCheck, fs)
-	if !hasAlreadyChecked {
-		cmd := exec.Command("/usr/bin/profiles", "show", "-type", "enrollment")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			if strings.Contains(string(out), "Request too soon") {
-				depCapable := getCachedDEPStatus(fs)
-				depstatus.DEPCapable = depCapable
-				return depstatus
-			}
-			return depstatus
+	// An error is a hint that could not be checked, which leaves the answer unknown like no hints at all. The table has no other way to report it, so it is dropped on purpose.
+	depCapable, err := readActivationRecordHints(dir)
+	if err != nil || depCapable == nil {
+		return depStatus{}
+	}
+	return depStatus{DEPCapable: *depCapable}
+}
+
+// readActivationRecordHints reads the files macOS leaves in dir about the Mac's activation record. depCapable is nil when there are none.
+//
+// Positive evidence wins: the Mac is DEP capable if .cloudConfigHasActivationRecord exists or .cloudConfigRecordFound holds a record the server recognized, even if .cloudConfigNoActivationRecord or .cloudConfigRecordNotFound is there too, because a check that failed (for example while offline) must not turn an assigned Mac into an unassigned one. Otherwise any hint file present means not DEP capable.
+func readActivationRecordHints(dir string) (depCapable *bool, err error) {
+	notFound := filepath.Base(CloudConfigRecordNotFound)
+	found := filepath.Base(CloudConfigRecordFound)
+	present := map[string]bool{}
+	for _, name := range []string{cloudConfigHasActivationRecord, cloudConfigNoActivationRecord, notFound, found} {
+		_, err := os.Stat(filepath.Join(dir, name))
+		switch {
+		case err == nil:
+			present[name] = true
+		case !errors.Is(err, os.ErrNotExist):
+			// Not knowing whether a hint is there leaves the answer unknown, not "no".
+			return nil, errors.Wrap(err, "mdm: checking activation record hints")
 		}
-
-		lines := bytes.Split(out, []byte("\n"))
-
-		if len(lines) > 3 {
-			depstatus.DEPCapable = true
-		}
+	}
+	if len(present) == 0 {
+		return nil, nil
 	}
 
-	depCapable := getCachedDEPStatus(fs)
-	depstatus.DEPCapable = depCapable
-
-	return depstatus
+	capable := present[cloudConfigHasActivationRecord] || (present[found] && cachedDEPStatus(filepath.Join(dir, found)))
+	return &capable, nil
 }
 
-// hasCheckedCloudConfigInPast24Hours returns true if the device has checked
-// it's cloud config record in the past 24 hours, false if the file is missing
-// or the time is more than 24 hours ago.
-func hasCheckedCloudConfigInPast24Hours(cloudConfigPath string, fs utils.FileSystem) bool {
-	if !utils.FileExists(fs, cloudConfigPath) {
-		return false
-	}
-
-	var cloudConfigTimerCheck cloudConfigTimerCheck
-	plistFile, err := os.Open(cloudConfigPath)
-	if err != nil {
-		// could not open file
-		return false
-	}
-
-	byteValue, err := io.ReadAll(plistFile)
-	if err != nil {
-		// could not read file to bytes
-		return false
-	}
-
-	err = plist.Unmarshal(byteValue, &cloudConfigTimerCheck)
-	if err != nil {
-		// could not unmarshal file from bytes to cloudConfigTimerCheck type
-		return false
-	}
-
-	dayAgo := time.Now().Add(-24 * time.Hour)
-	return cloudConfigTimerCheck.LastCloudConfigCheckTime.After(dayAgo)
-
-}
-
-// Will return true if the device appears to be DEP capable based on the on-disk contents, or false if not.
-func getCachedDEPStatus(fs utils.FileSystem) bool {
-	return cachedDEPStatus(fs, CloudConfigRecordNotFound, CloudConfigRecordFound)
-}
-
-// cachedDEPStatus is getCachedDEPStatus with the two record paths given, so a test can stage them.
-func cachedDEPStatus(fs utils.FileSystem, notFoundPath, foundPath string) bool {
-	if utils.FileExists(fs, notFoundPath) {
-		return false
-	}
-
+// cachedDEPStatus returns true if the cloud config record at foundPath is one the server recognized, or false if not or if it cannot be read.
+func cachedDEPStatus(foundPath string) bool {
 	var cloudConfigRecordFound map[string]interface{}
 	plistFile, err := os.Open(foundPath)
 	if err != nil {
 		// could not open file
 		return false
 	}
+	defer func() { _ = plistFile.Close() }()
 
 	byteValue, err := io.ReadAll(plistFile)
 	if err != nil {

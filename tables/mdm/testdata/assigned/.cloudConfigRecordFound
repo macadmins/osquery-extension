@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CloudConfigProfile</key>
+	<dict>
+		<key>AllowPairing</key>
+		<true/>
+		<key>AwaitDeviceConfigured</key>
+		<false/>
+		<key>ConfigurationURL</key>
+		<string>https://mdm.example.com/enroll</string>
+		<key>IsMDMUnremovable</key>
+		<true/>
+		<key>IsMandatory</key>
+		<true/>
+		<key>IsSupervised</key>
+		<true/>
+		<key>OrganizationName</key>
+		<string>Example</string>
+	</dict>
+</dict>
+</plist>

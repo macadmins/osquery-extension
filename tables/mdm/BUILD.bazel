@@ -16,10 +16,12 @@ go_library(
 go_test(
     name = "mdm_test",
     srcs = ["mdm_test.go"],
+    data = glob(["testdata/**"]),
     embed = [":mdm"],
     deps = [
         "//pkg/utils",
         "@com_github_osquery_osquery_go//plugin/table",
         "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
     ],
 )
