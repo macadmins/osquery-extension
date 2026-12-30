@@ -46,6 +46,7 @@ go_library(
         "//tables/fileline",
         "//tables/filevaultusers",
         "//tables/go_modules",
+        "//tables/js_packages",
         "//tables/localnetworkpermissions",
         "//tables/macos_profiles",
         "//tables/macosrsr",

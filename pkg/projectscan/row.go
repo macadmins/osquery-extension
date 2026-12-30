@@ -21,8 +21,10 @@ type Entry interface {
 
 // Row is one listed entry, or one diagnostic, before publication. Entry is the table's own
 // per-row data. Project is the table's data about the project as a whole, repeated on each of its
-// rows. SourceFile is set only on a diagnostic row about one source file, and is published as a
-// prefix of its warning.
+// rows. SourceFile is set on a diagnostic row about one source file, and is reported as a prefix
+// of its warning. On a listed row it is the file the row comes from: the scan does not report it,
+// a table's Publish may, and a Scanner with CompletePerSource needs it set to decide the row's
+// ScanComplete.
 type Row[E Entry, P any] struct {
 	User        string
 	UID         string
@@ -36,7 +38,11 @@ type Row[E Entry, P any] struct {
 	Project      P
 	Entry        E
 	ScanComplete bool
-	Warning      Warning
+	// Incomplete is set by Build on a row it knows is short whatever its own file's findings say,
+	// such as a row whose listing depends on another file that could not be used. The scan then
+	// reports the row incomplete.
+	Incomplete bool
+	Warning    Warning
 }
 
 // Filters returns the sets of names a query's `user =` and `project_path =` constraints name,

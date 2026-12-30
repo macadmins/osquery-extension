@@ -1,9 +1,9 @@
-// Package projectscan is the scan shared by the tables that inventory known files at the root of
-// each project developer clients record: go_modules and terraform_providers.
+// Package projectscan is the scan shared by the tables that inventory known files in each project
+// developer clients record: go_modules, terraform_providers and js_packages.
 //
 // A scan reads the projects each client recorded for an account (see pkg/devclients for why those
-// lists replace a directory walk), then the named files at each project root through pkg/fsscan.
-// It never walks a directory tree, and it reads only the root of a project.
+// lists replace a directory walk), then the named files in each project through pkg/fsscan: files
+// at the project root, or at fixed paths below it. It never walks a directory tree.
 //
 // The scan owns everything that does not depend on what the files hold: the account roster from
 // osquery's users table, the account and project_path filters, the home probe and the storage
@@ -52,8 +52,10 @@ type Parsed[F any] struct {
 // Scanner is what a table supplies to scan projects. E and P are the types of the table's rows
 // (see Row) and F is what its parser keeps of one source file.
 type Scanner[E Entry, P, F any] struct {
-	// Files are the names read at each project root, in the order they are read. Each is bounded
-	// by MaxFileSize.
+	// Files are the paths read in each project, relative to its root, in the order they are read:
+	// a name such as go.mod, or a fixed path below the root such as node_modules/.package-lock.json,
+	// with no ".." component. Each is bounded by MaxFileSize. A directory below the root is probed
+	// as the root is before a file in it is opened, because it can be a mount of its own.
 	Files       []string
 	MaxFileSize int64
 	// MaxRows and MaxOutputBytes bound the listed rows, and their bytes, one query returns across
@@ -71,7 +73,16 @@ type Scanner[E Entry, P, F any] struct {
 	// file that is absent or unusable is the zero F. Build leaves Home, ProjectPath and
 	// ScanComplete to the scan, which sets them: a project's rows are complete unless a finding
 	// about any of its files, or a stop before all were read, says otherwise.
+	// With CompletePerSource, Build sets each row's SourceFile to the file it comes from. Build
+	// can also return a diagnostic row about one of the files, with SourceFile and Warning set, and
+	// marks a row Incomplete when its listing depends on a file other than its own.
 	Build func(project devclients.Project, values []F) []Row[E, P]
+	// Noted, when set, is applied to the value of each file that has a finding before Build sees
+	// it, so Build can tell a file that is there but was not read or not usable, such as one over
+	// MaxFileSize, a cloud placeholder, a refused link or a malformed file, from an absent one:
+	// both are otherwise the zero F. It is applied as well to each file a stop for the time
+	// budget or a cancellation left unread.
+	Noted func(value F) F
 	// Publish renders a row as the strings osquery receives, so the output cap measures what is
 	// returned rather than what is stored.
 	Publish func(r Row[E, P]) map[string]string
@@ -81,11 +92,40 @@ type Scanner[E Entry, P, F any] struct {
 	// it so the readable ones are not mistaken for the whole project, and a table that reads one
 	// file sets it, because there is nothing else the refusal could be reported beside.
 	ReportRefusedLink bool
+	// CompletePerSource makes a listed row's ScanComplete describe its own source file: a finding
+	// about one file marks only the rows Build gave that file as SourceFile, so a malformed file
+	// leaves the rows of the project's other files complete. A stop that is not about one file, such
+	// as a cap, the time budget or a cancellation, still marks every row of the project incomplete.
+	// A table whose rows each come from one file sets it. Left false, a finding about any file
+	// marks every row of the project incomplete, for a table whose rows combine several files.
+	CompletePerSource bool
 	// Observe is an optional per-project check that reads nothing, such as the presence of a
 	// related file. The scan counts the projects it reports true for, and notes ObserveCode with
 	// that count after the project rows.
 	Observe     func(home string, homeStorage fsscan.ErrClass, projectRel string) bool
 	ObserveCode Code
+	// HomeRows, when set, lists rows read at fixed paths within each account's home that belong to
+	// no recorded project, such as a package manager's cache, after the project rows. Each row
+	// sets its ProjectPath to the directory it was read in, inside the home, and its own
+	// ScanComplete. The rows count against the output caps as project rows do, per ProjectPath,
+	// and are not listed once a cap, the time budget or a cancellation stopped the projects.
+	HomeRows func(scope HomeScope) []Row[E, P]
+}
+
+// HomeScope is what HomeRows reads in one home with.
+type HomeScope struct {
+	// Home is the account's home and Owner the account the reads must find as each file's owner,
+	// as for a project's files.
+	Home, Owner string
+	// Storage is where the home is stored.
+	Storage fsscan.ErrClass
+	// Wanted reports whether the query asks about a directory, its absolute path, so HomeRows
+	// skips one a project_path constraint does not name before reading it.
+	Wanted func(dir string) bool
+	// Continue reports whether the time budget and the query allow another read. HomeRows calls
+	// it before each listing and file read, and once it returns false stops, marking the rows of
+	// the directory it was reading incomplete. The scan then reports the stop.
+	Continue func() bool
 }
 
 // DiscoverAll lists the rows for every account the query asks about.

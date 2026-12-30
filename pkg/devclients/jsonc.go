@@ -10,6 +10,9 @@ package devclients
 //
 // It does not support single-quoted strings, which JSONC does not either.
 //
+// A block comment's line breaks are kept, so a line in the output is the same line in the input
+// and a syntax error found in the output is reported at its line in the file.
+//
 // Returns terminated=false when a block comment was opened and never closed. Such a file is
 // malformed, and the stripped prefix in front of the opener can still be valid JSON on its own,
 // so silently returning it would report a truncated file as a clean one. The caller turns a
@@ -58,11 +61,14 @@ func StripJSONC(in []byte) (out []byte, terminated bool) {
 				out = append(out, ' ')
 				i += 2
 				closed := false
-				// Scan forward to the closing */.
+				// Scan forward to the closing */, keeping each line break.
 				for i+1 < len(in) {
 					if in[i] == '*' && in[i+1] == '/' {
 						closed = true
 						break
+					}
+					if in[i] == '\n' {
+						out = append(out, '\n')
 					}
 					i++
 				}
