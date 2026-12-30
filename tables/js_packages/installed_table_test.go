@@ -1,6 +1,7 @@
 package js_packages
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/osquery/osquery-go/plugin/table"
 
+	"github.com/macadmins/osquery-extension/pkg/fsscan"
 	"github.com/macadmins/osquery-extension/pkg/projectscan"
 	"github.com/macadmins/osquery-extension/pkg/testutil"
 )
@@ -394,6 +396,127 @@ func TestACloudHeldInstallRecordBesideALocalLockfileIsAFinding(t *testing.T) {
 		if r["package_name"] != "" && r["scan_complete"] != "1" {
 			t.Errorf("the lockfile's row is incomplete: %v", r)
 		}
+	}
+}
+
+// filesBelow records the files below dir, and returns a function that gives the path of an open file
+// that is one of them, or "". It matches by identity, because os.Root on Windows names a file it
+// opens by its last component.
+func filesBelow(t *testing.T, dir string) func(file *os.File) string {
+	t.Helper()
+	files := map[string]os.FileInfo{}
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.Type().IsRegular() {
+			files[path], err = entry.Info()
+		}
+		return err
+	})
+	return func(file *os.File) string {
+		opened, err := file.Stat()
+		if err != nil {
+			t.Error(err)
+			return ""
+		}
+		for path, info := range files {
+			if os.SameFile(opened, info) {
+				return path
+			}
+		}
+		return ""
+	}
+}
+
+// TestInstallRecordsOnAnotherFilesystemAreNotRead: a node_modules or .pnpm directory that is a
+// mount on a network or userspace filesystem the home is not on is probed once, nothing below it
+// is opened, and each install record below it is one finding. The project's other files are read,
+// and the lockfile's rows stay complete.
+func TestInstallRecordsOnAnotherFilesystemAreNotRead(t *testing.T) {
+	below := []string{npmHiddenLockFile, pnpmInstalledLockFile, yarnStateFile, pnpmModulesFile}
+	pnpmLock := "lockfileVersion: '9.0'\n\npackages:\n\n  c@3.0.0:\n    resolution: {integrity: " + integrityA +
+		"}\n\nsnapshots:\n\n  c@3.0.0: {}\n"
+	for name, testCase := range map[string]struct {
+		mount    string
+		storage  error
+		reason   string
+		warned   []string
+		packages []string
+	}{
+		"node_modules on a network mount": {"node_modules", fsscan.ErrNetworkFilesystem, "network_filesystem",
+			below, []string{"a@1.0.0 " + packageLockFile}},
+		"node_modules on a userspace mount": {"node_modules", fsscan.ErrUserspaceFilesystem,
+			"userspace_filesystem", below, []string{"a@1.0.0 " + packageLockFile}},
+		".pnpm on a network mount": {"node_modules/.pnpm", fsscan.ErrNetworkFilesystem, "network_filesystem",
+			[]string{pnpmInstalledLockFile}, []string{"a@1.0.0 " + packageLockFile, "b@2.0.0 " + npmHiddenLockFile}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, _ := projectWith(t, map[string]string{packageLockFile: minimalLock("a", "1.0.0"),
+				npmHiddenLockFile: minimalLockHidden("b", "2.0.0"), pnpmInstalledLockFile: pnpmLock,
+				pnpmModulesFile: `{"skipped": []}`})
+			mount := filepath.Join("web", filepath.FromSlash(testCase.mount))
+			saved := seams
+			t.Cleanup(func() { seams = saved })
+			probes := map[string]int{}
+			seams.ProbeProject = func(base, rel string) error {
+				probes[rel]++
+				if rel == mount {
+					return testCase.storage
+				}
+				return saved.ProbeProject(base, rel)
+			}
+			// The placeholder check runs on each file a read opens, so it sees every one.
+			onMount := filesBelow(t, filepath.Join(home, mount))
+			seams.CloudPlaceholder = func(file *os.File) (bool, error) {
+				if path := onMount(file); path != "" {
+					t.Errorf("%s was opened on the mount", path)
+				}
+				return false, nil
+			}
+			rows := run(t, roster(map[string]string{"alice": home}), table.QueryContext{})
+			if got := packages(rows); !reflect.DeepEqual(got, testCase.packages) {
+				t.Errorf("packages = %v, want %v", got, testCase.packages)
+			}
+			got := warnings(rows)
+			if len(got) != len(testCase.warned) {
+				t.Fatalf("warnings = %v, want one about each of %v", got, testCase.warned)
+			}
+			for index, file := range testCase.warned {
+				want := file + ": " + warnSentences[projectscan.WarnSourceDirElsewhere] + " [reason=" + testCase.reason + "]"
+				if got[index] != want {
+					t.Errorf("warning %q, want %q", got[index], want)
+				}
+			}
+			for _, r := range rows {
+				if r["package_name"] != "" && r["scan_complete"] != "1" {
+					t.Errorf("a file on the home's storage has an incomplete row: %v", r)
+				}
+			}
+			if probes[mount] != 1 {
+				t.Errorf("the mount was probed %d times, want once", probes[mount])
+			}
+			if testCase.mount == "node_modules" && probes[filepath.Join(mount, ".pnpm")] != 0 {
+				t.Error("a directory below the mount was probed")
+			}
+		})
+	}
+}
+
+// TestInstallRecordsOnTheHomesFilesystemAreRead: with the home, the project and node_modules all on
+// a network filesystem, the install record is read, as the project's lockfile is.
+func TestInstallRecordsOnTheHomesFilesystemAreRead(t *testing.T) {
+	home, _ := projectWith(t, map[string]string{packageLockFile: minimalLock("a", "1.0.0"),
+		npmHiddenLockFile: minimalLockHidden("a", "1.0.0")})
+	saved := seams
+	t.Cleanup(func() { seams = saved })
+	seams.ProbeProject = func(base, rel string) error {
+		if err := saved.ProbeProject(base, rel); err != nil {
+			return err
+		}
+		return fsscan.ErrNetworkFilesystem
+	}
+	rows := run(t, roster(map[string]string{"alice": home}), table.QueryContext{})
+	want := []string{"a@1.0.0 " + npmHiddenLockFile, "a@1.0.0 " + packageLockFile}
+	if got := packages(rows); !reflect.DeepEqual(got, want) || len(warnings(rows)) != 0 {
+		t.Errorf("packages = %v, warnings = %v, want %v and no warning", got, warnings(rows), want)
 	}
 }
 

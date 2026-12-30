@@ -6,7 +6,7 @@ Core osquery's `npm_packages` reads the `package.json` of what is installed unde
 
 ## What a row establishes
 
-A row records what a file states, not what a build resolved. A lockfile row, `source = 'lockfile'`, is what a lockfile pins, a manifest row, `source = 'manifest'`, is the package manager `package.json` pins, and an installed row, `source = 'installed'`, is what the last install by a package manager recorded, or a package manager version Corepack downloaded, which is not always what is on disk now (see "Staleness"). Treat it as a candidate to confirm. Confirm a lockfile or installed row with `npm ls`, `pnpm why`, `yarn why` or `bun pm ls` in that project. Those commands list the project's dependency tree, so they do not confirm a manifest row, or a row from a Corepack `.corepack` file, whose package manager is usually no dependency: confirm a manifest row from the `packageManager` or `devEngines.packageManager` pin in that `package.json`, and a `.corepack` row from that `.corepack` file in its version directory.
+A row records what a file states, not what a build resolved. A lockfile row, `source = 'lockfile'`, is what a lockfile pins, a manifest row, `source = 'manifest'`, is the package manager `package.json` pins, and an installed row, `source = 'installed'`, is what the last install by a package manager recorded, or a package manager version Corepack downloaded, which is not always what is on disk now (see "Staleness"). Treat it as a candidate to confirm, and confirm it by reading files. For a lockfile or installed row, read the package's entry in the file `source_file` names, the versions the project's `package.json` files declare, and the project's CI build logs. For a manifest row, read the `packageManager` or `devEngines.packageManager` pin in that `package.json`, and for a row from a Corepack `.corepack` file, that file in its version directory. Don't run `npm ls`, `pnpm why`, `yarn why` or another package manager command in the project to confirm it, because the project chooses code some of them run: Yarn runs the release `yarnPath` names in `.yarnrc.yml` and loads the plugins that file lists (`runYarnPath` in `lib.ts` and `importPlugin` in `Configuration.ts` at `@yarnpkg/cli/4.9.2`), Yarn 1.22.22 runs the file `yarn-path` names in `.yarnrc` (`src/cli/index.js`), pnpm loads the project's `.pnpmfile.cjs` and installs its `configDependencies` for every command that reads the configuration (`getConfig` in `cli-utils` at v10.33.0), and Corepack downloads and runs the package manager `package.json` pins. On a compromised project that is the code under suspicion, run with the credentials of whoever runs the command.
 
 - A lockfile is written by an install and can lag `package.json`: a dependency added by hand, or one whose range changed, appears only after the next install. A project can also install from a different lockfile than the one at its root.
 - `version` is the version the lockfile pins and the package manager will install again. It does not say the package is installed on this host, and a package a lockfile lists can be one only a dev or optional dependency needs, and `dependency_type` says so where the lockfile records it.
@@ -72,6 +72,7 @@ Each install record reflects the last install by its package manager, and nothin
 - **A relocated pnpm virtual store.** With `virtual-store-dir` configured, `lock.yaml` is in that directory, which `node_modules/.modules.yaml` records. That location is not followed, because it can be outside the project, so such a project has no pnpm installed rows and no warning.
 - **pnpm 3 and earlier** wrote `node_modules/.pnpm-lock.yaml`, which is not read.
 - **A `node_modules` or `.pnpm` directory that is a symbolic link** is not entered, and each install record below it is a `source_link_refused` row (see "Containment and reads").
+- **A `node_modules` or `.pnpm` directory on a network or userspace filesystem** the home is not on is not read, and each install record it could contain is a `source_directory_stored_elsewhere` row, whether or not the file is there (see "Containment and reads").
 - **A Plug'n'Play state's ignore pattern.** `hydrateRuntimeState` passes a string `ignorePatternData` to JavaScript's `new RegExp`, which throws for a pattern it refuses, so Yarn's runtime cannot load such a state. The pattern is not checked, because Go's regular expressions read a pattern differently from JavaScript's, so a state whose pattern JavaScript refuses is listed as complete. Yarn writes the pattern it builds from its `pnpIgnorePatterns` setting.
 - **A Plug'n'Play state with no `locationBlacklistData`.** Yarn 2.4.3 writes a `locationBlacklistData` list in the state, and its `hydrateRuntimeState` iterates the list as it loads the state, which throws when the list is absent. Yarn 3 and 4 write no such list and their loaders do not read it (`generateSerializedState.ts` and `hydrateRuntimeState.ts` at `@yarnpkg/cli/2.4.3`, `3.8.7` and `4.9.2`). The state does not record which Yarn wrote it, so a state without the list is read, and a Yarn 2 state with the list removed by hand, which Yarn 2's runtime cannot load, is listed as complete.
 - **A workspace member's own `node_modules`.** Only the records under the project root are read, because npm installs workspace members' dependencies in the root's `node_modules`, and the root's pnpm and Yarn records cover every workspace member.
@@ -291,6 +292,7 @@ Every warning row contains one sentence from a fixed list in `warnings.go`, foll
 | `source_too_large` | this lockfile or install record is larger than the limit this scan reads, so what it records is missing from this project's rows | `limit=`, in bytes |
 | `source_link_refused` | this lockfile or install record is a symbolic link this scan did not follow, so what it records is missing from this project's rows | none |
 | `project_read_refused` | a lockfile or install record in a recorded project was refused by a safety check rather than being absent, so it exists and was deliberately not read | `reason=hard_link` or `reason=owner_mismatch` |
+| `source_directory_stored_elsewhere` | the directory of this lockfile or install record is on a network or userspace filesystem, unlike this account's home, and was not read, so whether the file is there is not known, and anything it records is missing from this project's rows | `reason=network_filesystem` or `reason=userspace_filesystem` |
 | `source_userspace_filesystem` | a lockfile or install record in a recorded project is on a filesystem implemented in userspace, where a read may fetch its contents on demand, and was not read | `count=1` |
 | `js_lockfile_malformed` | this lockfile or install record could not be parsed as the format its name says, so none of its packages are listed | `line=`, the line of the first syntax error, when it is known |
 | `js_lockfile_version_unsupported` | this lockfile or install record declares a format version this table does not read, so none of its packages are listed | none |
@@ -380,6 +382,7 @@ Each lockfile and install record is read the way every file in this family of ta
 - A recorded project outside the home is not read, and containment folds case on macOS and Windows.
 - A lockfile that is a symbolic link is followed one hop on macOS and Linux when its target is a regular file in the same home, which covers a lockfile shared between checkouts. A link that is not followed, such as one to another account's file, a link to a link, or any link on Windows, is a `source_link_refused` row. Unlike a table that reads one file, this one always reports the refusal, because a project that keeps its lockfile behind a link would otherwise read as one with no packages.
 - An install record is read at its fixed path below the project, with the same refusal at every component: a `node_modules` or `.pnpm` directory that is a symbolic link, such as a `node_modules` linked to a `node_modules.nosync` directory, is not entered, even when it points inside the home, and each install record below it is a `source_link_refused` row. An install record whose own last component is a link is followed one hop as a lockfile is.
+- `node_modules` and `node_modules/.pnpm` can each be a mount inside a local project, so each gets the storage checks the project's directory gets before a file in it is opened. One on a network or userspace filesystem the home is not on is opened once, to find that out, and no file in it is. Each install record below it is a `source_directory_stored_elsewhere` row, and the project's other files are still read.
 - A lockfile another account owns is refused and reported as `project_read_refused` with `reason=owner_mismatch`. A file owned by the home's account, or by root on POSIX or SYSTEM, Administrators or TrustedInstaller on Windows, is read, because a file the account's own sudo or a root container wrote is still that account's inventory. The account is identified by its uid on POSIX and by its whole SID on Windows, and a Windows file whose owner cannot be read is refused.
 - A project in a cloud storage provider's folder, or on a network or userspace filesystem the home is not on, is counted and not read, and a lockfile or install record whose content a provider stores is not read and is reported in a `source_cloud_placeholder` row, so a read never makes a cloud storage provider download a file. A project on a network filesystem that the home is on too is read, as the home is, so that read is network I/O.
 - `bun.lockb` is opened only to see whether it is a regular file, with the same checks, and never read. A link to it is followed one hop to decide whether it counts, and one that cannot be followed still counts, because it shows the project used Bun, as does a `bun.lockb` that is there and that a check refuses to open, such as one this process may not open. A missing one, or one that is a directory or a device, does not count.
@@ -414,7 +417,11 @@ The caps bound the extension's work and are not set to fit a log pipeline. A pro
 
 ## Query budget
 
-One time budget covers every account in a query, set by `MACADMINS_EXTENSION_WALK_TIMEOUT` and 60 seconds by default. An account the budget does not reach gets a row saying so rather than no rows. The budget is cooperative: it is checked before each list read, directory probe and file read, and it does not interrupt an operation already under way. A read that blocks, such as one on a hung network mount, keeps the query waiting until it returns.
+One time budget covers every account in a query, set by `MACADMINS_EXTENSION_WALK_TIMEOUT` and 60 seconds by default. An account the budget does not reach gets a row saying so rather than no rows. The budget is cooperative: it is checked before each list read, directory probe and file read, and it does not interrupt an operation already under way. One that blocks keeps the query waiting until it returns. A network mount whose server is gone blocks in these places:
+
+- Opening a directory to find out where it is stored: the home, a project's directory, `node_modules`, `node_modules/.pnpm`, a directory a link's target is in, or a Corepack folder.
+- Listing a package manager's folder in Corepack's, which looks at each version directory in it before that directory gets its own storage check.
+- Reading the folders in the home where clients keep their project lists, which get no storage check.
 
 A query that scans the table more than once, as an `IN` list on `user` or `project_path` or a join can (see [Narrowing by user](#narrowing-by-user), [Narrowing by project](#narrowing-by-project) and [Joining with other tables](#joining-with-other-tables)), has the budget and the row and byte caps for each scan.
 
@@ -529,29 +536,40 @@ SELECT user, project_path, source, source_file, package_name, version, relations
 WHERE has_install_script = 1;
 ```
 
-One package's locked and installed versions in each project, compared as sets, in one scan of the table. Each row is a version in one set and not the other: `locked = 1` and `installed = 0` is a version the lockfile pins and the install record does not list, and `locked = 0` and `installed = 1` the reverse. Either can mean the project was installed from another lockfile or has not been reinstalled since the lockfile changed, and the first can also be an install that left the version out on purpose, such as an optional package for another platform that pnpm skipped or a dev dependency `pnpm install --prod` left out (see "Installed rows"). The query alone cannot tell which cause applies. A project whose two sets are equal has no row, whatever order the versions come in, and a project with no install record for the package is left out here. These per-project queries group by `user` and `project_path`, so two accounts that report the same `project_path`, such as accounts that share a home, stay apart. Within one account, two projects whose paths redact to the same text, or that are both emptied, report the same `project_path` (see "What reaches a column"), and these columns cannot compare them per project:
+One package's locked and installed versions in each project, compared as sets, in one scan of the table. Each row is a version of the package in one project. `locked = 1` and `installed = 0` is a version the lockfile pins and the install record does not list, and `locked = 0` and `installed = 1` the reverse. Either can mean the project was installed from another lockfile or has not been reinstalled since the lockfile changed, and the first can also be an install that left the version out on purpose, such as an optional package for another platform that pnpm skipped or a dev dependency `pnpm install --prod` left out (see "Installed rows"). The query alone cannot tell which cause applies.
+
+`indeterminate = 1` means a lockfile or install record of the project was not read in full, so a `0` in `locked` or `installed` can be a version the scan did not see. The warning about an install record is a row of its own with no `package_name`, and the lockfile's rows stay complete beside it, so the query keeps the project's warning rows and checks `scan_complete` on every row of the project. It leaves out the `package.json` warnings, and the rows whose `dependency_type` is `package_manager` or `config`: the package manager a `package.json` or pnpm's setup document pins, the ones Corepack downloaded, and pnpm's `configDependencies`. No install record lists those, so they would always look missing. A project that also depends on the same version of one of them only through another package has one lockfile row for both, which is left out too. Such a project has a row for each version found, even when the two sets look equal or no install record lists the package. Any other project has rows only when an install record lists the package and the two sets differ, whatever order the versions come in:
 
 ```sql
-SELECT user, project_path, package_name, version, locked, installed
+SELECT user, project_path, package_name, version, locked, installed, indeterminate
 FROM (
   SELECT user, project_path, package_name, version,
     max(source = 'lockfile') AS locked, max(source = 'installed') AS installed,
-    max(max(source = 'installed')) OVER (PARTITION BY user, project_path, package_name) AS recorded
+    max(max(source = 'installed')) OVER (PARTITION BY user, project_path, package_name) AS recorded,
+    max(max(scan_complete = 0)) OVER (PARTITION BY user, project_path) AS indeterminate
   FROM js_packages
-  WHERE package_name = 'lodash'
+  WHERE (package_name = 'lodash' AND dependency_type NOT IN ('package_manager', 'config'))
+    OR (warning != '' AND project_path != '' AND warning NOT LIKE 'package.json:%')
   GROUP BY user, project_path, package_name, version)
-WHERE recorded = 1 AND locked != installed;
+WHERE package_name != '' AND (indeterminate = 1 OR (recorded = 1 AND locked != installed));
 ```
 
-The projects that pin the package and have no install record for it, such as one never installed on this computer:
+The projects that pin the package and have no install record for it, such as one never installed on this computer. `indeterminate = 1` has the same meaning, so the package can be in an install record the scan did not read, and only a row with `indeterminate = 0` says no record lists it:
 
 ```sql
-SELECT user, project_path, package_name, group_concat(DISTINCT version) AS locked
-FROM js_packages
-WHERE package_name = 'lodash'
-GROUP BY user, project_path, package_name
-HAVING max(source = 'installed') = 0;
+SELECT user, project_path, package_name, locked, indeterminate
+FROM (
+  SELECT user, project_path, package_name, group_concat(DISTINCT version) AS locked,
+    max(source = 'installed') AS installed,
+    max(max(scan_complete = 0)) OVER (PARTITION BY user, project_path) AS indeterminate
+  FROM js_packages
+  WHERE (package_name = 'lodash' AND dependency_type NOT IN ('package_manager', 'config'))
+    OR (warning != '' AND project_path != '' AND warning NOT LIKE 'package.json:%')
+  GROUP BY user, project_path, package_name)
+WHERE package_name != '' AND installed = 0;
 ```
+
+Neither query has a row for a project when no file that was read lists the package, such as one whose only lockfile is malformed, or for a project the scan did not reach. The warning rows report both (see [What `scan_complete` means](#what-scan_complete-means)). These per-project queries group by `user` and `project_path`, so two accounts that report the same `project_path`, such as accounts that share a home, stay apart. Within one account, two projects whose paths redact to the same text, or that are both emptied, report the same `project_path` (see "What reaches a column"), and these columns cannot compare them per project.
 
 Projects pinning a package manager, and the cached copies Corepack downloaded for each account, with whether a hash is recorded (a pin's hash is the one Corepack checks a download against, and a cached copy's is the one Corepack wrote for its own download and does not check again):
 

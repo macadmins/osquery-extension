@@ -1,6 +1,7 @@
 package projectscan
 
 import (
+	"os"
 	"path/filepath"
 
 	"github.com/macadmins/osquery-extension/pkg/devclients"
@@ -23,6 +24,72 @@ type sourceFile[F any] struct {
 	// present is set when the file was read, whether or not it held an entry, so a refused
 	// sibling is reported beside an empty file too.
 	present bool
+}
+
+// sourceDirs decides which directories between one project's root and its source files are read,
+// such as node_modules and node_modules/.pnpm above node_modules/.pnpm/lock.yaml. Each can be a
+// mount the project's root is not on, so it gets the storage checks the root gets, once per
+// project, before anything in it is opened.
+type sourceDirs struct {
+	project     string                 // the project, relative to the home
+	homeStorage fsscan.ErrClass        // where the home is stored
+	probed      map[string]error       // what each directory's probe returned, by its path in the project
+	probe       func(rel string) error // probes a directory, relative to the home
+	proceed     func() bool            // reports whether the time budget and the query allow another step
+}
+
+// check returns false when the budget stopped the scan before file, a path relative to the project
+// root, could be opened, and otherwise why a directory above file is not read, or nil when file can
+// be opened. The budget is checked before every file, and again after each probe, because a probe
+// can stall on a mount.
+//
+// A directory on a network or userspace filesystem is read when the home is on that kind of
+// filesystem too, as a project is. Nothing in any other directory whose probe returned an error is
+// opened: it is absent, is a symbolic link or not a directory, or its storage is undecided. What a
+// probe found is kept even when it used up the budget, and the next file stops the scan.
+func (dirs sourceDirs) check(file string) (proceed bool, unread error) {
+	if !dirs.proceed() {
+		return false, nil
+	}
+	for index := range len(file) {
+		if !os.IsPathSeparator(file[index]) {
+			continue
+		}
+		dir := file[:index]
+		found, known := dirs.probed[dir]
+		if !known {
+			found = dirs.probe(filepath.Join(dirs.project, dir))
+			dirs.probed[dir] = found
+		}
+		if class := fsscan.ClassifyError(found); class != fsscan.ClassNone && class != dirs.homeStorage {
+			return true, found
+		}
+		if !known && !dirs.proceed() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// unreadDir is what a source file yields when sourceDirs found a directory above it that is not
+// read: what readSource would, without opening the directory again. Below one that is absent, or is
+// not a directory, the file is absent, and one that is a symbolic link is refused.
+func (scan Scanner[E, P, F]) unreadDir(err error) sourceFile[F] {
+	if fsscan.IsNotDirectory(err) {
+		return sourceFile[F]{}
+	}
+	switch class := fsscan.ClassifyError(err); class {
+	case fsscan.ClassAbsent:
+		return sourceFile[F]{}
+	case fsscan.ClassRefusedPath:
+		return sourceFile[F]{linkRefused: true}
+	case fsscan.ClassCloudPlaceholder:
+		return sourceFile[F]{cloudStored: true}
+	case fsscan.ClassNetworkFilesystem, fsscan.ClassUserspaceFilesystem:
+		return sourceFile[F]{findings: []Warning{{Code: WarnSourceDirElsewhere, Class: class}}}
+	}
+	w, _ := ReadFailure(err, scan.MaxFileSize)
+	return sourceFile[F]{findings: []Warning{w}}
 }
 
 // readSource reads and parses one source file in a project. file is a path relative to the

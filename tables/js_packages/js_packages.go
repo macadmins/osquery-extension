@@ -15,8 +15,8 @@
 // package.json, a project can be installed from another lockfile, and a package can be pinned and
 // not present. An installed row establishes what the last install by that package manager
 // recorded, which another tool changing node_modules afterwards can leave stale. A row is
-// therefore a candidate for a package advisory, to confirm with the package manager in that
-// project, rather than proof that the version is in use.
+// therefore a candidate for a package advisory, rather than proof that the version is in use.
+// Confirm it by reading files, as a package manager command can run code the project chooses.
 //
 // Credential handling. Every column has a value from a closed set, an integer, a value checked
 // against the npm package name, version, host or integrity grammar, the account's name and

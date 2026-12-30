@@ -132,18 +132,26 @@ func (scan Scanner[E, P, F]) DiscoverHome(ctx context.Context, account fsscan.Us
 			continue
 		}
 		files := make([]sourceFile[F], len(scan.Files))
+		dirs := sourceDirs{project: project.Rel, homeStorage: homeStorage, probed: map[string]error{},
+			probe:   func(rel string) error { return seams.ProbeProject(home, rel) },
+			proceed: func() bool { return fsscan.BudgetRemains(ctx, deadline) }}
 		stopped, partial, read := false, false, len(scan.Files)
 		for index, file := range scan.Files {
 			// Checked before each file rather than each project, so one project's second file
 			// is not read after the budget has run out. What the first file yielded is still
 			// listed, marked incomplete, because the project's other file was not read, and so
 			// is any row Build makes from the noted inputs of a stop before the first file.
-			if !fsscan.BudgetRemains(ctx, deadline) {
+			proceed, unread := dirs.check(file)
+			if !proceed {
 				note(Warning{Code: budgetCode(ctx)})
 				stopped, partial, read = true, true, index
 				break
 			}
-			files[index] = scan.readSource(home, owner, homeStorage, project, file)
+			if unread != nil {
+				files[index] = scan.unreadDir(unread)
+			} else {
+				files[index] = scan.readSource(home, owner, homeStorage, project, file)
+			}
 			// With CompletePerSource each row describes one file, so a file whose content a
 			// provider stores is a finding about that file, and the project's other files are
 			// still read.

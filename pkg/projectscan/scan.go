@@ -54,7 +54,8 @@ type Parsed[F any] struct {
 type Scanner[E Entry, P, F any] struct {
 	// Files are the paths read in each project, relative to its root, in the order they are read:
 	// a name such as go.mod, or a fixed path below the root such as node_modules/.package-lock.json,
-	// with no ".." component. Each is bounded by MaxFileSize.
+	// with no ".." component. Each is bounded by MaxFileSize. A directory below the root is probed
+	// as the root is before a file in it is opened, because it can be a mount of its own.
 	Files       []string
 	MaxFileSize int64
 	// MaxRows and MaxOutputBytes bound the listed rows, and their bytes, one query returns across

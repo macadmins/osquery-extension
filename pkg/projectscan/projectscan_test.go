@@ -3,6 +3,7 @@ package projectscan
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -464,5 +465,130 @@ func TestAStopBeforeTheFirstFileMarksTheProjectIncomplete(t *testing.T) {
 	}
 	if listed == 0 {
 		t.Errorf("rows = %+v, want Build's rows from the noted inputs", rows)
+	}
+}
+
+// TestASourceDirectoryIsProbedBeforeItsFilesAreRead: a directory below the project root is probed
+// once however many files it contains. One whose probe fails is not opened, and each file below it
+// is a finding, or, with no CompletePerSource, a project stored with a cloud provider. A stop
+// during the probe, which can stall on a mount, leaves the files below it unread.
+func TestASourceDirectoryIsProbedBeforeItsFilesAreRead(t *testing.T) {
+	const nested, deeper = "sub/first.txt", "sub/deep/second.txt"
+	file := filepath.Join(t.TempDir(), "file")
+	testutil.WriteFile(t, file, "")
+	notDirectory := fsscan.ProbeProjectDir(filepath.Dir(file), "file")
+	if !fsscan.IsNotDirectory(notDirectory) {
+		t.Fatalf("probing a regular file: %v, want not a directory", notDirectory)
+	}
+	for name, testCase := range map[string]struct {
+		probe  error
+		cancel bool
+		read   []string
+		want   []Warning
+	}{
+		"local": {read: []string{fixtureFile, nested, deeper}},
+		"network": {probe: fsscan.ErrNetworkFilesystem, read: []string{fixtureFile},
+			want: []Warning{{Code: WarnSourceDirElsewhere, Class: fsscan.ClassNetworkFilesystem},
+				{Code: WarnSourceDirElsewhere, Class: fsscan.ClassNetworkFilesystem}}},
+		"denied": {probe: os.ErrPermission, read: []string{fixtureFile},
+			want: []Warning{{Code: WarnSourceUnreadable, Class: fsscan.ClassDenied},
+				{Code: WarnSourceUnreadable, Class: fsscan.ClassDenied}}},
+		"cloud": {probe: fsscan.ErrCloudPlaceholder, read: []string{fixtureFile},
+			want: []Warning{{Code: WarnProjectInCloudStorage, Count: 1}}},
+		"stopped": {cancel: true, read: []string{fixtureFile}, want: []Warning{{Code: WarnCancelledInHome}}},
+		// The files are there, so a read after either answer would show in read.
+		"absent":          {probe: fs.ErrNotExist, read: []string{fixtureFile}},
+		"not a directory": {probe: notDirectory, read: []string{fixtureFile}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, project := fixtureHome(t, "root")
+			testutil.WriteFile(t, filepath.Join(project, nested), "one")
+			testutil.WriteFile(t, filepath.Join(project, deeper), "two")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			scan := fixtureScanner()
+			scan.Files = []string{fixtureFile, nested, deeper}
+			parse := scan.Parse
+			var read []string
+			scan.Parse = func(file string, data []byte) Parsed[[]string] {
+				read = append(read, file)
+				return parse(file, data)
+			}
+			probes := map[string]int{}
+			scan.Seams = func() Seams {
+				seams := DefaultSeams()
+				seams.ProbeProject = func(base, rel string) error {
+					probes[rel]++
+					if rel != filepath.Join("svc", "sub") {
+						return fsscan.ProbeProjectDir(base, rel)
+					}
+					if testCase.cancel {
+						cancel()
+					}
+					return testCase.probe
+				}
+				return seams
+			}
+			rows := scan.DiscoverAll(ctx, fixtureRoster(map[string]string{"alice": home}), nil, nil)
+			var got []Warning
+			for _, r := range rows {
+				if !r.Warning.Empty() {
+					got = append(got, r.Warning)
+				}
+			}
+			if !reflect.DeepEqual(read, testCase.read) || !reflect.DeepEqual(got, testCase.want) {
+				t.Errorf("read %v with warnings %+v, want %v with %+v", read, got, testCase.read, testCase.want)
+			}
+			if probes[filepath.Join("svc", "sub")] != 1 {
+				t.Errorf("probes = %v, want one of sub", probes)
+			}
+		})
+	}
+}
+
+// TestAStopBelowAnUnreadDirectoryIsReported: the budget is checked before each file, one below a
+// directory already found on other storage included. A stop during the probe that found it leaves
+// that finding on the first file, and the stop marks every row of the project incomplete.
+func TestAStopBelowAnUnreadDirectoryIsReported(t *testing.T) {
+	home, _ := fixtureHome(t, "root")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	scan := fixtureScanner()
+	scan.CompletePerSource = true
+	scan.Files = []string{fixtureFile, "sub/first.txt", "sub/second.txt"}
+	build := scan.Build
+	scan.Build = func(project devclients.Project, values [][]string) []Row[testEntry, struct{}] {
+		rows := build(project, values)
+		for index := range rows {
+			rows[index].SourceFile = fixtureFile
+		}
+		return rows
+	}
+	scan.Seams = func() Seams {
+		seams := DefaultSeams()
+		seams.ProbeProject = func(base, rel string) error {
+			if rel == filepath.Join("svc", "sub") {
+				cancel()
+				return fsscan.ErrNetworkFilesystem
+			}
+			return fsscan.ProbeProjectDir(base, rel)
+		}
+		return seams
+	}
+	rows := scan.DiscoverAll(ctx, fixtureRoster(map[string]string{"alice": home}), nil, nil)
+	if got := rowWarnings(rows); !reflect.DeepEqual(got, []Code{WarnCancelledInHome, WarnSourceDirElsewhere}) {
+		t.Errorf("warnings = %v, want the stop and one finding about the first file", got)
+	}
+	listed := 0
+	for _, r := range rows {
+		if r.Entry.Listed() {
+			listed++
+			if r.ScanComplete {
+				t.Errorf("row %+v is complete after a stop", r)
+			}
+		}
+	}
+	if listed != 1 {
+		t.Errorf("rows = %+v, want the root file's row", rows)
 	}
 }

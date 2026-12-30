@@ -644,7 +644,8 @@ func TestEveryWarningHasASentence(t *testing.T) {
 		warnPnpScriptUnread, warnPnpDataMissing, warnValuesDropped, warnCommentUnchecked,
 		projectscan.WarnSourceUnreadable,
 		projectscan.WarnSourceLinkRefused, projectscan.WarnSourceTooLarge, projectscan.WarnProjectRefused,
-		projectscan.WarnSourceUserspaceFS, projectscan.WarnSourceCloudPlaceholder} {
+		projectscan.WarnSourceUserspaceFS, projectscan.WarnSourceCloudPlaceholder,
+		projectscan.WarnSourceDirElsewhere} {
 		if warnSentences[code] == "" {
 			t.Errorf("%s has no sentence", code)
 		}

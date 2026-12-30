@@ -70,7 +70,9 @@ var (
 // every read applies, and reports ErrNetworkFilesystem when the directory is on a network
 // filesystem, or ErrUserspaceFilesystem when it is on a userspace one. A caller probes once per
 // project, before reading any file in it, so a project on a network mount costs one directory
-// open and none of its files are opened. Any other error is the open's own, for ClassifyError.
+// open and none of its files are opened. A directory below the project's root can be a mount of
+// its own, so a caller that reads files in one probes it too. Any other error is the open's own,
+// for ClassifyError.
 //
 // A recorded project can be the home itself, which ContainProjectPath reports as ".". That has
 // no component for OpenBeneath to open, so the home is opened directly, with the same refusal
